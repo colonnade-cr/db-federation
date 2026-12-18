@@ -6,6 +6,78 @@ require "./sql_pushdown"
 
 module Querious
   module Federation
+    # Shared SQL-to-Arrow type mapping helpers for SQLite and PostgreSQL.
+    module TypeMapping
+      extend self
+
+      def map_sqlite_type(raw_type : String) : Columnar::DataType
+        upper = raw_type.strip.upcase
+        return Columnar::DataType.utf8_view if upper.empty?
+
+        if upper.includes?("BOOL")
+          Columnar::DataType.boolean
+        elsif upper == "INT4" || upper == "INT32"
+          Columnar::DataType.int32
+        elsif upper.includes?("INT")
+          Columnar::DataType.int64
+        elsif upper == "FLOAT4" || upper == "FLOAT32"
+          Columnar::DataType.float32
+        elsif upper.includes?("REAL") || upper.includes?("FLOA") || upper.includes?("DOUB") ||
+              upper.includes?("NUM") || upper.includes?("DEC")
+          Columnar::DataType.float64
+        elsif upper.includes?("BLOB") || upper.includes?("BINARY")
+          Columnar::DataType.binary_view
+        elsif upper == "DATE"
+          Columnar::DataType.date32
+        elsif upper.includes?("TIMESTAMP") || upper.includes?("DATETIME")
+          Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
+        elsif upper.includes?("CHAR") || upper.includes?("CLOB") || upper.includes?("TEXT") || upper.includes?("STR")
+          Columnar::DataType.utf8_view
+        else
+          Columnar::DataType.utf8_view
+        end
+      end
+
+      def map_postgres_type(
+        data_type : String,
+        udt_name : String,
+        numeric_precision : Int32? = nil,
+        numeric_scale : Int32? = nil,
+        numeric_as_float : Bool = false,
+      ) : Columnar::DataType
+        dt = data_type.strip.downcase
+        udt = udt_name.strip.downcase
+
+        if dt == "boolean" || udt == "bool"
+          Columnar::DataType.boolean
+        elsif dt == "smallint" || dt == "integer" || udt == "int2" || udt == "int4"
+          Columnar::DataType.int32
+        elsif dt == "bigint" || udt == "int8"
+          Columnar::DataType.int64
+        elsif dt == "real" || udt == "float4"
+          Columnar::DataType.float32
+        elsif dt == "double precision" || dt == "money" || udt == "float8"
+          Columnar::DataType.float64
+        elsif dt == "numeric" || dt == "decimal" || udt == "numeric"
+          if numeric_as_float
+            Columnar::DataType.float64
+          else
+            prec = (numeric_precision || 38).clamp(1, 38)
+            sc = (numeric_scale || 10).clamp(0, prec)
+            Columnar::DataType.decimal128(prec, sc)
+          end
+        elsif dt == "date" || udt == "date"
+          Columnar::DataType.date32
+        elsif dt == "bytea" || udt == "bytea"
+          Columnar::DataType.binary_view
+        elsif dt.starts_with?("timestamp") || udt == "timestamp" || udt == "timestamptz"
+          Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
+        else
+          Columnar::DataType.utf8_view
+        end
+      end
+    end
+
     # Federated relational `TableProvider` backed by any `crystal-db` `DB::Database`
     # (SQLite3 or PostgreSQL) with projection, filter, and limit pushdown.
     class DbTableProvider
@@ -14,14 +86,17 @@ module Querious
       getter remote_table : String
       getter dialect : SqlDialectKind
       getter batch_size : Int32
-      getter last_pushed_sql : String?
-      getter last_pushed_params : Array(DB::Any)
+      getter source_id : String
+      getter? numeric_as_float : Bool
 
+      @mutex = Mutex.new
       @db : DB::Database?
       @uri : String?
       @owns_db : Bool
       @schema : Columnar::Schema?
       @closed = false
+      @last_pushed_sql : String? = nil
+      @last_pushed_params : Array(DB::Any) = [] of DB::Any
 
       def initialize(
         db_or_uri : DB::Database | String,
@@ -29,49 +104,76 @@ module Querious
         @dialect : SqlDialectKind,
         schema : Columnar::Schema? = nil,
         @batch_size : Int32 = 8_192,
+        source_id : String? = nil,
+        @numeric_as_float : Bool = false,
       )
         raise ArgumentError.new("batch_size must be >= 1, got #{@batch_size}") if @batch_size < 1
         if db_or_uri.is_a?(DB::Database)
           @db = db_or_uri
           @uri = nil
           @owns_db = false
+          @source_id = source_id || "db:#{@dialect}:#{db_or_uri.object_id}"
         else
           @db = nil
           @uri = db_or_uri
           @owns_db = true
+          @source_id = source_id || "uri:#{@dialect}:#{db_or_uri}"
         end
         @schema = schema
-        @last_pushed_sql = nil
-        @last_pushed_params = [] of DB::Any
+      end
+
+      def last_pushed_sql : String?
+        @mutex.synchronize { @last_pushed_sql }
+      end
+
+      def last_pushed_params : Array(DB::Any)
+        @mutex.synchronize { @last_pushed_params.dup }
+      end
+
+      def record_pushed_sql(sql : String, params : Array(DB::Any)) : Nil
+        @mutex.synchronize do
+          @last_pushed_sql = sql
+          @last_pushed_params = params.dup
+        end
       end
 
       # Returns the active `DB::Database`, lazily opening the URI connection if needed.
       def database : DB::Database
-        raise Querious::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
-        if db = @db
-          db
-        else
-          uri = @uri || raise Querious::Error.new("DbTableProvider has neither a DB::Database nor a URI")
-          opened = DB.open(uri)
-          @db = opened
-          opened
+        @mutex.synchronize do
+          raise Querious::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
+          if db = @db
+            db
+          else
+            uri = @uri || raise Querious::Error.new("DbTableProvider has neither a DB::Database nor a URI")
+            opened = DB.open(uri)
+            @db = opened
+            opened
+          end
         end
       end
 
       # Closes the underlying `DB::Database` if it was opened from a URI by this provider.
       # Safe to call multiple times; does not close caller-owned `DB::Database` handles.
       def close : Nil
-        return if @closed
-        @closed = true
-        if @owns_db
-          @db.try(&.close)
-          @db = nil
+        @mutex.synchronize do
+          return if @closed
+          @closed = true
+          if @owns_db
+            @db.try(&.close)
+            @db = nil
+          end
         end
       end
 
       # Returns the explicit schema if supplied, or auto-introspects the remote table schema.
       def schema : Columnar::Schema
-        @schema ||= introspect_schema
+        if existing = @mutex.synchronize { @schema }
+          return existing
+        end
+        introspected = introspect_schema
+        @mutex.synchronize do
+          @schema ||= introspected
+        end
       end
 
       def boundedness : Boundedness
@@ -80,7 +182,7 @@ module Querious
 
       def supports_filter_pushdown(filters : Array(LogicalExpr)) : Array(FilterPushdown)
         filters.map do |expr|
-          SqlPushdown.can_push?(expr) ? FilterPushdown::Exact : FilterPushdown::Unsupported
+          SqlPushdown.can_push?(expr, @dialect) ? FilterPushdown::Exact : FilterPushdown::Unsupported
         end
       end
 
@@ -103,8 +205,7 @@ module Querious
           fetch,
           @dialect
         )
-        @last_pushed_sql = sql
-        @last_pushed_params = params
+        record_pushed_sql(sql, params)
 
         DbScanExec.new(
           self,
@@ -147,7 +248,7 @@ module Querious
             _dflt = rs.read
             _pk = rs.read(Int64)
 
-            dt = map_sqlite_type(col_type)
+            dt = TypeMapping.map_sqlite_type(col_type)
             fields << Columnar::Field.new(col_name, dt, nullable: notnull == 0)
           end
         end
@@ -167,7 +268,7 @@ module Querious
                               end
 
         query = <<-SQL
-          SELECT column_name, data_type, udt_name, is_nullable
+          SELECT column_name, data_type, udt_name, is_nullable, numeric_precision, numeric_scale
           FROM information_schema.columns
           WHERE table_schema = $1 AND table_name = $2
           ORDER BY ordinal_position
@@ -180,8 +281,10 @@ module Querious
             data_type = rs.read(String)
             udt_name = rs.read(String?) || ""
             is_nullable = rs.read(String)
+            num_prec = rs.read(Int32?)
+            num_scale = rs.read(Int32?)
 
-            dt = map_postgres_type(data_type, udt_name)
+            dt = TypeMapping.map_postgres_type(data_type, udt_name, num_prec, num_scale, @numeric_as_float)
             fields << Columnar::Field.new(col_name, dt, nullable: is_nullable.upcase != "NO")
           end
         end
@@ -190,49 +293,6 @@ module Querious
           raise SchemaError.new("PostgreSQL table #{@remote_table.inspect} not found or has no columns")
         end
         Columnar::Schema.new(fields)
-      end
-
-      private def map_sqlite_type(raw_type : String) : Columnar::DataType
-        upper = raw_type.strip.upcase
-        return Columnar::DataType.utf8_view if upper.empty?
-
-        if upper.includes?("BOOL")
-          Columnar::DataType.boolean
-        elsif upper == "INT4" || upper == "INT32"
-          Columnar::DataType.int32
-        elsif upper.includes?("INT")
-          Columnar::DataType.int64
-        elsif upper == "FLOAT4" || upper == "FLOAT32"
-          Columnar::DataType.float32
-        elsif upper.includes?("REAL") || upper.includes?("FLOA") || upper.includes?("DOUB") ||
-              upper.includes?("NUM") || upper.includes?("DEC")
-          Columnar::DataType.float64
-        elsif upper.includes?("CHAR") || upper.includes?("CLOB") || upper.includes?("TEXT") || upper.includes?("STR")
-          Columnar::DataType.utf8_view
-        else
-          Columnar::DataType.utf8_view
-        end
-      end
-
-      private def map_postgres_type(data_type : String, udt_name : String) : Columnar::DataType
-        dt = data_type.strip.downcase
-        udt = udt_name.strip.downcase
-
-        if dt == "boolean" || udt == "bool"
-          Columnar::DataType.boolean
-        elsif dt == "smallint" || dt == "integer" || udt == "int2" || udt == "int4"
-          Columnar::DataType.int32
-        elsif dt == "bigint" || udt == "int8"
-          Columnar::DataType.int64
-        elsif dt == "real" || udt == "float4"
-          Columnar::DataType.float32
-        elsif dt == "double precision" || dt == "numeric" || dt == "decimal" || dt == "money" || udt == "float8"
-          Columnar::DataType.float64
-        elsif dt.starts_with?("timestamp") || udt == "timestamp" || udt == "timestamptz"
-          Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
-        else
-          Columnar::DataType.utf8_view
-        end
       end
     end
 
@@ -243,8 +303,9 @@ module Querious
         remote_table : String,
         schema : Columnar::Schema? = nil,
         batch_size : Int32 = 8_192,
+        source_id : String? = nil,
       )
-        super(db_or_uri, remote_table, SqlDialectKind::Sqlite, schema, batch_size)
+        super(db_or_uri, remote_table, SqlDialectKind::Sqlite, schema, batch_size, source_id: source_id)
       end
     end
 
@@ -255,8 +316,140 @@ module Querious
         remote_table : String,
         schema : Columnar::Schema? = nil,
         batch_size : Int32 = 8_192,
+        source_id : String? = nil,
+        numeric_as_float : Bool = false,
       )
-        super(db_or_uri, remote_table, SqlDialectKind::Postgres, schema, batch_size)
+        super(
+          db_or_uri,
+          remote_table,
+          SqlDialectKind::Postgres,
+          schema,
+          batch_size,
+          source_id: source_id,
+          numeric_as_float: numeric_as_float,
+        )
+      end
+    end
+
+    # Pull-based `RecordBatchStream` that executes a parameterized SQL query
+    # lazily against any `DB::Database` supplier, streams off-GC `RecordBatch`es
+    # on demand in `batch_size` chunks, and synchronously closes `DB::ResultSet`
+    # on completion, error, or early cancellation.
+    class DbResultStream < RecordBatchStream
+      getter schema : Columnar::Schema
+
+      @db_proc : Proc(DB::Database)
+      @sql : String
+      @params : Array(DB::Any)
+      @batch_size : Int32
+      @fetch : Int64?
+      @pool : Columnar::MemoryPool
+      @cancellation : CancellationToken
+
+      @rs : DB::ResultSet? = nil
+      @started = false
+      @exhausted = false
+      @emitted = 0_i64
+      @watermark_sent = false
+      @closed = false
+
+      def initialize(
+        @db_proc : Proc(DB::Database),
+        @schema : Columnar::Schema,
+        @sql : String,
+        @params : Array(DB::Any),
+        @batch_size : Int32,
+        @fetch : Int64?,
+        @pool : Columnar::MemoryPool,
+        @cancellation : CancellationToken,
+      )
+      end
+
+      def next_message : StreamMessage
+        if @closed || @cancellation.cancelled?
+          close
+          return EndOfStream.new
+        end
+
+        if @exhausted
+          return finish_stream
+        end
+
+        if (f = @fetch) && @emitted >= f
+          close_result_set
+          @exhausted = true
+          return finish_stream
+        end
+
+        begin
+          rs = ensure_result_set
+          max_rows = @batch_size
+          if f = @fetch
+            rem = (f - @emitted).to_i32
+            max_rows = Math.min(max_rows, rem)
+          end
+
+          if max_rows <= 0
+            close_result_set
+            @exhausted = true
+            return finish_stream
+          end
+
+          batch, hit_end = DbScanExec.read_next_batch(rs, @schema, max_rows, @pool, @cancellation)
+          if hit_end
+            close_result_set
+            @exhausted = true
+          end
+
+          if b = batch
+            @emitted += b.row_count
+            if (f = @fetch) && @emitted >= f
+              close_result_set
+              @exhausted = true
+            end
+            return b
+          end
+
+          close_result_set
+          @exhausted = true
+          finish_stream
+        rescue ex
+          close
+          raise ex
+        end
+      end
+
+      def close : Nil
+        return if @closed
+        @closed = true
+        @exhausted = true
+        close_result_set
+      end
+
+      private def ensure_result_set : DB::ResultSet
+        if rs = @rs
+          return rs
+        end
+        @started = true
+        rs = @db_proc.call.query(@sql, args: @params)
+        @rs = rs
+        rs
+      end
+
+      private def close_result_set : Nil
+        if rs = @rs
+          @rs = nil
+          rs.close
+        end
+      end
+
+      private def finish_stream : StreamMessage
+        unless @watermark_sent
+          @watermark_sent = true
+          return Watermark::MAX
+        end
+        @closed = true
+        EndOfStream.new
       end
     end
 
@@ -295,8 +488,9 @@ module Querious
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("DbScanExec only has 1 partition, got #{partition}") unless partition == 0
 
+        prov = @provider
         DbResultStream.new(
-          @provider,
+          -> { prov.database },
           @schema,
           @pushed_sql,
           @pushed_params,
@@ -319,133 +513,11 @@ module Querious
         write_line(io, indent, parts.join(' '))
       end
 
-      # Pull-based `RecordBatchStream` that executes the pushed-down SQL query
-      # lazily, streams off-GC `RecordBatch`es on demand in `batch_size` chunks,
-      # and synchronously closes the `DB::ResultSet` on completion, error, or
-      # early cancellation.
-      private class DbResultStream < RecordBatchStream
-        getter schema : Columnar::Schema
-
-        @provider : DbTableProvider
-        @sql : String
-        @params : Array(DB::Any)
-        @batch_size : Int32
-        @fetch : Int64?
-        @pool : Columnar::MemoryPool
-        @cancellation : CancellationToken
-
-        @rs : DB::ResultSet? = nil
-        @started = false
-        @exhausted = false
-        @emitted = 0_i64
-        @watermark_sent = false
-        @closed = false
-
-        def initialize(
-          @provider,
-          @schema,
-          @sql,
-          @params,
-          @batch_size,
-          @fetch,
-          @pool,
-          @cancellation,
-        )
-        end
-
-        def next_message : StreamMessage
-          if @closed || @cancellation.cancelled?
-            close
-            return EndOfStream.new
-          end
-
-          if @exhausted
-            return finish_stream
-          end
-
-          if (f = @fetch) && @emitted >= f
-            close_result_set
-            @exhausted = true
-            return finish_stream
-          end
-
-          begin
-            rs = ensure_result_set
-            max_rows = @batch_size
-            if f = @fetch
-              rem = (f - @emitted).to_i32
-              max_rows = Math.min(max_rows, rem)
-            end
-
-            if max_rows <= 0
-              close_result_set
-              @exhausted = true
-              return finish_stream
-            end
-
-            batch, hit_end = DbScanExec.read_next_batch(rs, @schema, max_rows, @pool, @cancellation)
-            if hit_end
-              close_result_set
-              @exhausted = true
-            end
-
-            if b = batch
-              @emitted += b.row_count
-              if (f = @fetch) && @emitted >= f
-                close_result_set
-                @exhausted = true
-              end
-              return b
-            end
-
-            close_result_set
-            @exhausted = true
-            finish_stream
-          rescue ex
-            close
-            raise ex
-          end
-        end
-
-        def close : Nil
-          return if @closed
-          @closed = true
-          @exhausted = true
-          close_result_set
-        end
-
-        private def ensure_result_set : DB::ResultSet
-          if rs = @rs
-            return rs
-          end
-          @started = true
-          rs = @provider.database.query(@sql, args: @params)
-          @rs = rs
-          rs
-        end
-
-        private def close_result_set : Nil
-          if rs = @rs
-            @rs = nil
-            rs.close
-          end
-        end
-
-        private def finish_stream : StreamMessage
-          unless @watermark_sent
-            @watermark_sent = true
-            return Watermark::MAX
-          end
-          @closed = true
-          EndOfStream.new
-        end
-      end
-
       # :nodoc:
       # Reads up to `max_rows` rows from `rs` into a single `RecordBatch`.
       # Returns `{batch, exhausted}` where `exhausted` is `true` iff `rs.move_next`
       # returned `false` (so callers never invoke `move_next` again after EOF).
-      protected def self.read_next_batch(
+      def self.read_next_batch(
         rs : DB::ResultSet,
         schema : Columnar::Schema,
         max_rows : Int32,
@@ -514,7 +586,7 @@ module Querious
       # Ownership-safe per-column builder used while streaming `DB::ResultSet` rows.
       # Guarantees idempotent `#release` on error or cancellation so zero off-GC
       # memory leaks occur.
-      private abstract class ColumnBuilder
+      abstract class ColumnBuilder
         @finished = false
         @released = false
 
@@ -534,6 +606,22 @@ module Querious
           release_resources
         end
 
+        def self.pg_numeric_to_i64(v : ::PG::Numeric) : Int64
+          s = v.to_s
+          if dot = s.index('.')
+            s = s[0...dot]
+          end
+          s.empty? || s == "-" ? 0_i64 : s.to_i64
+        end
+
+        def self.pg_numeric_to_u64(v : ::PG::Numeric) : UInt64
+          s = v.to_s
+          if dot = s.index('.')
+            s = s[0...dot]
+          end
+          s.empty? ? 0_u64 : s.to_u64
+        end
+
         def self.for_type(
           dt : Columnar::DataType,
           initial_capacity : Int32,
@@ -542,6 +630,8 @@ module Querious
           case dt.kind
           when .int64?, .timestamp?, .duration?
             Int64ColumnBuilder.new(initial_capacity, pool, dt)
+          when .date32?
+            Date32ColumnBuilder.new(initial_capacity, pool, dt)
           when .int32?
             Int32ColumnBuilder.new(initial_capacity, pool, dt)
           when .int16?
@@ -560,25 +650,34 @@ module Querious
             Float64ColumnBuilder.new(initial_capacity, pool, dt)
           when .float32?
             Float32ColumnBuilder.new(initial_capacity, pool, dt)
+          when .decimal128?
+            Decimal128ColumnBuilder.new(initial_capacity, pool, dt)
           when .boolean?
-            BooleanColumnBuilder.new(initial_capacity)
+            BooleanColumnBuilder.new(initial_capacity, pool)
           when .utf8_view?
             Utf8ColumnBuilder.new(initial_capacity, pool)
+          when .binary_view?
+            BinaryViewColumnBuilder.new(initial_capacity, pool)
           else
             raise UnsupportedError.new("DbScanExec does not support column type #{dt}")
           end
         end
       end
 
-      private class Int64ColumnBuilder < ColumnBuilder
+      class Int64ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(Int64)
+        @data_type : Columnar::DataType
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Int64).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Columnar::MemoryPool, @data_type : Columnar::DataType)
+          @builder = Columnar::PrimitiveArrayBuilder(Int64).new(cap, pool: pool, data_type: @data_type)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
-          case v = rs.read
+          append_value(rs.read)
+        end
+
+        def append_value(v) : Nil
+          case v
           when Nil
             @builder.append_null
           when Int64
@@ -586,13 +685,21 @@ module Querious
           when Int32, Int16, Int8, UInt8, UInt16, UInt32
             @builder.append(v.to_i64)
           when Time
-            @builder.append(v.to_unix_ns.to_i64)
+            @builder.append(time_to_unit_i64(v))
+          when Time::Span
+            @builder.append(span_to_unit_i64(v))
           when Float64, Float32
             @builder.append(v.to_i64)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_i64(v))
           when Bool
             @builder.append(v ? 1_i64 : 0_i64)
           when String
-            @builder.append(v.to_i64)
+            if @data_type.kind.timestamp?
+              @builder.append(time_to_unit_i64(parse_timestamp_string(v)))
+            else
+              @builder.append(v.to_i64)
+            end
           else
             raise CastError.new("Cannot convert DB value #{v.inspect} (#{v.class}) to Int64")
           end
@@ -605,9 +712,144 @@ module Querious
         def release_resources : Nil
           @builder.release
         end
+
+        private def time_to_unit_i64(t : Time) : Int64
+          unit = @data_type.time_unit || Columnar::TimeUnit::Nanosecond
+          case unit
+          when .second?
+            t.to_unix
+          when .millisecond?
+            t.to_unix_ms
+          when .microsecond?
+            t.to_unix * 1_000_000_i64 + (t.nanosecond // 1_000).to_i64
+          else
+            t.to_unix_ns.to_i64
+          end
+        end
+
+        private def span_to_unit_i64(s : Time::Span) : Int64
+          unit = @data_type.time_unit || Columnar::TimeUnit::Nanosecond
+          case unit
+          when .second?
+            s.total_seconds.to_i64
+          when .millisecond?
+            s.total_milliseconds.to_i64
+          when .microsecond?
+            s.total_microseconds.to_i64
+          else
+            s.total_nanoseconds.to_i64
+          end
+        end
+
+        private def parse_timestamp_string(raw : String) : Time
+          s = raw.strip
+          if t = (Time.parse_rfc3339(s) rescue nil)
+            return t
+          end
+          if s.includes?('.')
+            Time.parse_utc(s, "%Y-%m-%d %H:%M:%S.%N")
+          elsif s.includes?('T')
+            Time.parse_utc(s, "%Y-%m-%dT%H:%M:%S")
+          elsif s.includes?(' ')
+            Time.parse_utc(s, "%Y-%m-%d %H:%M:%S")
+          else
+            Time.parse_utc(s, "%Y-%m-%d")
+          end
+        end
       end
 
-      private class Int32ColumnBuilder < ColumnBuilder
+      class Date32ColumnBuilder < ColumnBuilder
+        SECS_PER_DAY = 86_400_i64
+
+        @builder : Columnar::PrimitiveArrayBuilder(Int32)
+
+        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
+          @builder = Columnar::PrimitiveArrayBuilder(Int32).new(cap, pool: pool, data_type: dt)
+        end
+
+        def append_from(rs : DB::ResultSet) : Nil
+          append_value(rs.read)
+        end
+
+        def append_value(v) : Nil
+          case v
+          when Nil
+            @builder.append_null
+          when Int32
+            @builder.append(v)
+          when Int64, Int16, Int8, UInt8, UInt16
+            @builder.append(v.to_i32)
+          when Time
+            @builder.append((v.to_unix // SECS_PER_DAY).to_i32)
+          when String
+            s = v.strip
+            if i = s.to_i32?
+              @builder.append(i)
+            else
+              t = (Time.parse_utc(s, "%Y-%m-%d") rescue nil) ||
+                  (Time.parse_rfc3339(s) rescue nil) ||
+                  Time.parse_utc(s, "%Y-%m-%d %H:%M:%S")
+              @builder.append((t.to_unix // SECS_PER_DAY).to_i32)
+            end
+          else
+            raise CastError.new("Cannot convert DB value #{v.inspect} (#{v.class}) to Date32")
+          end
+        end
+
+        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+          @builder.finish
+        end
+
+        def release_resources : Nil
+          @builder.release
+        end
+      end
+
+      class Decimal128ColumnBuilder < ColumnBuilder
+        @builder : Columnar::Decimal128ArrayBuilder
+
+        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
+          @builder = Columnar::Decimal128ArrayBuilder.new(dt, initial_capacity: cap, pool: pool)
+        end
+
+        def append_from(rs : DB::ResultSet) : Nil
+          append_value(rs.read)
+        end
+
+        def append_value(v) : Nil
+          case v
+          when Nil
+            @builder.append_null
+          when ::PG::Numeric
+            @builder.append_parsed(v.to_s)
+          when Int128
+            @builder.append(v)
+          when Int64, Int32, Int16, Int8, UInt64, UInt32, UInt16, UInt8
+            @builder.append_parsed(v.to_s)
+          when Float64, Float32
+            sc = @builder.data_type.decimal_scale.to_i32
+            if sc >= 0
+              @builder.append_parsed(sprintf("%.#{sc}f", v.to_f64))
+            else
+              @builder.append_parsed(v.to_f64.round.to_i64.to_s)
+            end
+          when String
+            @builder.append_parsed(v)
+          else
+            raise CastError.new("Cannot convert DB value #{v.inspect} (#{v.class}) to Decimal128")
+          end
+        end
+
+        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+          @builder.finish
+        end
+
+        def release_resources : Nil
+          @builder.release
+        end
+      end
+
+      class Int32ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(Int32)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -624,6 +866,8 @@ module Querious
             @builder.append(v.to_i32)
           when Float64, Float32
             @builder.append(v.to_i32)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_i64(v).to_i32)
           when Bool
             @builder.append(v ? 1_i32 : 0_i32)
           when String
@@ -642,7 +886,7 @@ module Querious
         end
       end
 
-      private class Int16ColumnBuilder < ColumnBuilder
+      class Int16ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(Int16)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -657,6 +901,8 @@ module Querious
             @builder.append(v)
           when Int64, Int32, Int8, UInt8
             @builder.append(v.to_i16)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_i64(v).to_i16)
           when String
             @builder.append(v.to_i16)
           else
@@ -673,7 +919,7 @@ module Querious
         end
       end
 
-      private class Int8ColumnBuilder < ColumnBuilder
+      class Int8ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(Int8)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -688,6 +934,8 @@ module Querious
             @builder.append(v)
           when Int64, Int32, Int16
             @builder.append(v.to_i8)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_i64(v).to_i8)
           when String
             @builder.append(v.to_i8)
           else
@@ -704,7 +952,7 @@ module Querious
         end
       end
 
-      private class UInt64ColumnBuilder < ColumnBuilder
+      class UInt64ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(UInt64)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -717,6 +965,8 @@ module Querious
             @builder.append_null
           when Int64, Int32, Int16, Int8, UInt64, UInt32, UInt16, UInt8
             @builder.append(v.to_u64)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_u64(v))
           when String
             @builder.append(v.to_u64)
           else
@@ -733,7 +983,7 @@ module Querious
         end
       end
 
-      private class UInt32ColumnBuilder < ColumnBuilder
+      class UInt32ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(UInt32)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -746,6 +996,8 @@ module Querious
             @builder.append_null
           when Int64, Int32, Int16, Int8, UInt32, UInt16, UInt8
             @builder.append(v.to_u32)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_u64(v).to_u32)
           when String
             @builder.append(v.to_u32)
           else
@@ -762,7 +1014,7 @@ module Querious
         end
       end
 
-      private class UInt16ColumnBuilder < ColumnBuilder
+      class UInt16ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(UInt16)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -775,6 +1027,8 @@ module Querious
             @builder.append_null
           when Int64, Int32, Int16, Int8, UInt16, UInt8
             @builder.append(v.to_u16)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_u64(v).to_u16)
           when String
             @builder.append(v.to_u16)
           else
@@ -791,7 +1045,7 @@ module Querious
         end
       end
 
-      private class UInt8ColumnBuilder < ColumnBuilder
+      class UInt8ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(UInt8)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -804,6 +1058,8 @@ module Querious
             @builder.append_null
           when Int64, Int32, Int16, Int8, UInt8
             @builder.append(v.to_u8)
+          when ::PG::Numeric
+            @builder.append(ColumnBuilder.pg_numeric_to_u64(v).to_u8)
           when String
             @builder.append(v.to_u8)
           else
@@ -820,7 +1076,7 @@ module Querious
         end
       end
 
-      private class Float64ColumnBuilder < ColumnBuilder
+      class Float64ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(Float64)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -853,7 +1109,7 @@ module Querious
         end
       end
 
-      private class Float32ColumnBuilder < ColumnBuilder
+      class Float32ColumnBuilder < ColumnBuilder
         @builder : Columnar::PrimitiveArrayBuilder(Float32)
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
@@ -886,27 +1142,28 @@ module Querious
         end
       end
 
-      private class BooleanColumnBuilder < ColumnBuilder
-        @values : Array(Bool?)
+      # Off-GC bit-packed boolean column builder (zero GC Array(Bool?) overhead).
+      class BooleanColumnBuilder < ColumnBuilder
+        @builder : Columnar::BooleanArrayBuilder
 
-        def initialize(cap : Int32)
-          @values = Array(Bool?).new(cap)
+        def initialize(cap : Int32, pool : Columnar::MemoryPool)
+          @builder = Columnar::BooleanArrayBuilder.new(cap, pool: pool)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
           case v = rs.read
           when Nil
-            @values << nil
+            @builder.append_null
           when Bool
-            @values << v
+            @builder.append(v)
           when Int64, Int32, Int16, Int8
-            @values << (v != 0)
+            @builder.append(v != 0)
           when String
             low = v.strip.downcase
             if low == "true" || low == "1" || low == "t" || low == "yes"
-              @values << true
+              @builder.append(true)
             elsif low == "false" || low == "0" || low == "f" || low == "no"
-              @values << false
+              @builder.append(false)
             else
               raise CastError.new("Cannot convert DB string #{v.inspect} to Bool")
             end
@@ -916,15 +1173,15 @@ module Querious
         end
 
         def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
-          Columnar::BooleanArray.from_nullable(@values, pool: pool)
+          @builder.finish
         end
 
         def release_resources : Nil
-          @values.clear
+          @builder.release
         end
       end
 
-      private class Utf8ColumnBuilder < ColumnBuilder
+      class Utf8ColumnBuilder < ColumnBuilder
         @builder : Columnar::Utf8ViewArrayBuilder
 
         def initialize(cap : Int32, pool : Columnar::MemoryPool)
@@ -941,6 +1198,39 @@ module Querious
             @builder.append_bytes(v)
           else
             @builder.append(v.to_s)
+          end
+        end
+
+        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+          @builder.finish
+        end
+
+        def release_resources : Nil
+          @builder.release
+        end
+      end
+
+      class BinaryViewColumnBuilder < ColumnBuilder
+        @builder : Columnar::BinaryViewArrayBuilder
+
+        def initialize(cap : Int32, pool : Columnar::MemoryPool)
+          @builder = Columnar::BinaryViewArrayBuilder.new(cap, pool: pool)
+        end
+
+        def append_from(rs : DB::ResultSet) : Nil
+          append_value(rs.read)
+        end
+
+        def append_value(v) : Nil
+          case v
+          when Nil
+            @builder.append_null
+          when Bytes
+            @builder.append(v)
+          when String
+            @builder.append(v.to_slice)
+          else
+            raise CastError.new("Cannot convert DB value #{v.inspect} (#{v.class}) to BinaryView")
           end
         end
 
