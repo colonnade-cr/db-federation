@@ -415,15 +415,15 @@ module Querious
 
       private def infer_value_type(val) : Columnar::DataType
         case val
-        when Bool           then Columnar::DataType.boolean
-        when Int32          then Columnar::DataType.int32
-        when Int64          then Columnar::DataType.int64
-        when Float32        then Columnar::DataType.float32
-        when Float64        then Columnar::DataType.float64
-        when Bytes          then Columnar::DataType.binary_view
-        when Time           then Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
-        when ::PG::Numeric  then @numeric_as_float ? Columnar::DataType.float64 : Columnar::DataType.decimal128(38, 10)
-        else                     Columnar::DataType.utf8_view
+        when Bool          then Columnar::DataType.boolean
+        when Int32         then Columnar::DataType.int32
+        when Int64         then Columnar::DataType.int64
+        when Float32       then Columnar::DataType.float32
+        when Float64       then Columnar::DataType.float64
+        when Bytes         then Columnar::DataType.binary_view
+        when Time          then Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
+        when ::PG::Numeric then @numeric_as_float ? Columnar::DataType.float64 : Columnar::DataType.decimal128(38, 10)
+        else                    Columnar::DataType.utf8_view
         end
       end
 
