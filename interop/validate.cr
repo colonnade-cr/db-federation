@@ -217,7 +217,7 @@ def seed_sqlite(path : String) : Nil
   end
 end
 
-def read_logical_indices(batch : Querious::Columnar::RecordBatch) : Array(Int32)
+def read_logical_indices(batch : Arrow::RecordBatch) : Array(Int32)
   if sel = batch.selection
     Array(Int32).new(sel.length) { |i| sel[i].to_i32 }
   else
@@ -266,7 +266,7 @@ begin
   seed_postgres(pg_uri)
   seed_sqlite(sqlite_path)
 
-  pool = Querious::Columnar::MemoryPool.new
+  pool = Arrow::MemoryPool.new
   session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
 
   pg_cat = session.register_postgres_catalog("pg", pg_uri)
@@ -288,14 +288,14 @@ begin
       ["customer_id", "account_num", "name", "region_code", "credit_limit", "active"],
       "pg_customers column names",
     )
-    runner.assert_eq(cust_schema.field("customer_id").data_type, Querious::Columnar::DataType.int32, "pg INTEGER -> Int32")
+    runner.assert_eq(cust_schema.field("customer_id").data_type, Arrow::DataType.int32, "pg INTEGER -> Int32")
     runner.assert_eq(cust_schema.field("customer_id").nullable?, false, "pg_customers.customer_id NOT NULL")
-    runner.assert_eq(cust_schema.field("account_num").data_type, Querious::Columnar::DataType.int64, "pg BIGINT -> Int64")
-    runner.assert_eq(cust_schema.field("name").data_type, Querious::Columnar::DataType.utf8_view, "pg TEXT -> Utf8View")
+    runner.assert_eq(cust_schema.field("account_num").data_type, Arrow::DataType.int64, "pg BIGINT -> Int64")
+    runner.assert_eq(cust_schema.field("name").data_type, Arrow::DataType.utf8_view, "pg TEXT -> Utf8View")
     runner.assert_eq(cust_schema.field("region_code").nullable?, true, "pg_customers.region_code nullable")
-    runner.assert_eq(cust_schema.field("credit_limit").data_type, Querious::Columnar::DataType.float64, "pg DOUBLE PRECISION -> Float64")
+    runner.assert_eq(cust_schema.field("credit_limit").data_type, Arrow::DataType.float64, "pg DOUBLE PRECISION -> Float64")
     runner.assert_eq(cust_schema.field("credit_limit").nullable?, true, "pg_customers.credit_limit nullable")
-    runner.assert_eq(cust_schema.field("active").data_type, Querious::Columnar::DataType.boolean, "pg BOOLEAN -> Boolean")
+    runner.assert_eq(cust_schema.field("active").data_type, Arrow::DataType.boolean, "pg BOOLEAN -> Boolean")
     runner.assert_eq(cust_schema.field("active").nullable?, false, "pg_customers.active NOT NULL")
 
     ord_tbl = pg_pub.table?("pg_orders").not_nil!.as(Querious::Federation::PostgresTable)
@@ -305,10 +305,10 @@ begin
       ["order_id", "customer_id", "region_code", "amount", "status", "rush"],
       "pg_orders column names",
     )
-    runner.assert_eq(ord_schema.field("order_id").data_type, Querious::Columnar::DataType.int64, "pg_orders.order_id BIGINT")
-    runner.assert_eq(ord_schema.field("customer_id").data_type, Querious::Columnar::DataType.int32, "pg_orders.customer_id INTEGER")
-    runner.assert_eq(ord_schema.field("amount").data_type, Querious::Columnar::DataType.float64, "pg_orders.amount DOUBLE PRECISION")
-    runner.assert_eq(ord_schema.field("rush").data_type, Querious::Columnar::DataType.boolean, "pg_orders.rush BOOLEAN")
+    runner.assert_eq(ord_schema.field("order_id").data_type, Arrow::DataType.int64, "pg_orders.order_id BIGINT")
+    runner.assert_eq(ord_schema.field("customer_id").data_type, Arrow::DataType.int32, "pg_orders.customer_id INTEGER")
+    runner.assert_eq(ord_schema.field("amount").data_type, Arrow::DataType.float64, "pg_orders.amount DOUBLE PRECISION")
+    runner.assert_eq(ord_schema.field("rush").data_type, Arrow::DataType.boolean, "pg_orders.rush BOOLEAN")
     runner.assert_eq(ord_schema.field("rush").nullable?, true, "pg_orders.rush nullable")
 
     sq_pub = sq_catalog.schema?("public").not_nil!
@@ -317,8 +317,8 @@ begin
     reg_tbl = sq_pub.table?("sq_regions").not_nil!.as(Querious::Federation::SqliteTable)
     reg_schema = reg_tbl.schema
     runner.assert_eq(reg_schema.column_names, ["region_code", "region_name", "tax_rate", "eu_member"], "sq_regions columns")
-    runner.assert_eq(reg_schema.field("tax_rate").data_type, Querious::Columnar::DataType.float64, "sqlite REAL -> Float64")
-    runner.assert_eq(reg_schema.field("eu_member").data_type, Querious::Columnar::DataType.boolean, "sqlite BOOLEAN -> Boolean")
+    runner.assert_eq(reg_schema.field("tax_rate").data_type, Arrow::DataType.float64, "sqlite REAL -> Float64")
+    runner.assert_eq(reg_schema.field("eu_member").data_type, Arrow::DataType.boolean, "sqlite BOOLEAN -> Boolean")
 
     disc_tbl = sq_pub.table?("sq_discounts").not_nil!.as(Querious::Federation::SqliteTable)
     disc_schema = disc_tbl.schema
@@ -355,9 +355,9 @@ begin
     begin
       got = [] of {String?, Float64?, Bool?}
       batches.each do |b|
-        names = b["name"].as(Querious::Columnar::Utf8ViewArray)
-        limits = b["credit_limit"].as(Querious::Columnar::Float64Array)
-        actives = b["active"].as(Querious::Columnar::BooleanArray)
+        names = b["name"].as(Arrow::Utf8ViewArray)
+        limits = b["credit_limit"].as(Arrow::Float64Array)
+        actives = b["active"].as(Arrow::BooleanArray)
         read_logical_indices(b).each do |i|
           got << {names[i], limits[i], actives[i]}
         end
@@ -388,12 +388,12 @@ begin
     begin
       rows = [] of {Int32?, Int64?, String?, String?, Float64?, Bool?}
       null_batches.each do |b|
-        c_id = b["customer_id"].as(Querious::Columnar::Int32Array)
-        c_acc = b["account_num"].as(Querious::Columnar::Int64Array)
-        c_name = b["name"].as(Querious::Columnar::Utf8ViewArray)
-        c_reg = b["region_code"].as(Querious::Columnar::Utf8ViewArray)
-        c_lim = b["credit_limit"].as(Querious::Columnar::Float64Array)
-        c_act = b["active"].as(Querious::Columnar::BooleanArray)
+        c_id = b["customer_id"].as(Arrow::Int32Array)
+        c_acc = b["account_num"].as(Arrow::Int64Array)
+        c_name = b["name"].as(Arrow::Utf8ViewArray)
+        c_reg = b["region_code"].as(Arrow::Utf8ViewArray)
+        c_lim = b["credit_limit"].as(Arrow::Float64Array)
+        c_act = b["active"].as(Arrow::BooleanArray)
         read_logical_indices(b).each do |i|
           rows << {c_id[i], c_acc[i], c_name[i], c_reg[i], c_lim[i], c_act[i]}
         end
@@ -430,8 +430,8 @@ begin
     begin
       rich_rows = [] of {Int32?, String?}
       rich_batches.each do |b|
-        c_id = b["customer_id"].as(Querious::Columnar::Int32Array)
-        c_name = b["name"].as(Querious::Columnar::Utf8ViewArray)
+        c_id = b["customer_id"].as(Arrow::Int32Array)
+        c_name = b["name"].as(Arrow::Utf8ViewArray)
         read_logical_indices(b).each { |i| rich_rows << {c_id[i], c_name[i]} }
       end
       runner.assert_eq(rich_rows, [{1, "Alice"}, {3, "Carol"}, {6, "Frank"}], "PG ILIKE + IN + BETWEEN exact rows")
@@ -468,9 +468,9 @@ begin
     begin
       got = [] of {String?, String?, Float64?}
       sq_batches.each do |b|
-        rc = b["region_code"].as(Querious::Columnar::Utf8ViewArray)
-        rn = b["region_name"].as(Querious::Columnar::Utf8ViewArray)
-        tr = b["tax_rate"].as(Querious::Columnar::Float64Array)
+        rc = b["region_code"].as(Arrow::Utf8ViewArray)
+        rn = b["region_name"].as(Arrow::Utf8ViewArray)
+        tr = b["tax_rate"].as(Arrow::Float64Array)
         read_logical_indices(b).each { |i| got << {rc[i], rn[i], tr[i]} }
       end
       runner.assert_eq(got.size, 2, "SQLite LIMIT 2 row count")
@@ -488,8 +488,8 @@ begin
       runner.assert(disc_tbl.last_pushed_sql.not_nil!.includes?("IS NULL"), "SQLite IS NULL pushdown")
       rows = [] of {String?, String?}
       null_batches.each do |b|
-        rc = b["region_code"].as(Querious::Columnar::Utf8ViewArray)
-        pc = b["promo_code"].as(Querious::Columnar::Utf8ViewArray)
+        rc = b["region_code"].as(Arrow::Utf8ViewArray)
+        pc = b["promo_code"].as(Arrow::Utf8ViewArray)
         read_logical_indices(b).each { |i| rows << {rc[i], pc[i]} }
       end
       runner.assert_eq(rows, [{"ap-south", nil}], "SQLite NULL promo_code row")
@@ -524,10 +524,10 @@ begin
     begin
       rows = [] of {String?, Int64?, Float64?, Float64?}
       batches.each do |b|
-        rn = b["region_name"].as(Querious::Columnar::Utf8ViewArray)
-        cnt = b["order_cnt"].as(Querious::Columnar::Int64Array)
-        gross = b["gross_total"].as(Querious::Columnar::Float64Array)
-        taxed = b["taxed_total"].as(Querious::Columnar::Float64Array)
+        rn = b["region_name"].as(Arrow::Utf8ViewArray)
+        cnt = b["order_cnt"].as(Arrow::Int64Array)
+        gross = b["gross_total"].as(Arrow::Float64Array)
+        taxed = b["taxed_total"].as(Arrow::Float64Array)
         read_logical_indices(b).each do |i|
           rows << {rn[i], cnt[i], gross[i], taxed[i]}
         end
@@ -568,11 +568,11 @@ begin
     begin
       drows = [] of {Int64?, Float64?, Bool?, Float64?, String?}
       disc_batches.each do |b|
-        oid = b["order_id"].as(Querious::Columnar::Int64Array)
-        amt = b["amount"].as(Querious::Columnar::Float64Array)
-        rush = b["rush"].as(Querious::Columnar::BooleanArray)
-        dpct = b["discount_pct"].as(Querious::Columnar::Float64Array)
-        promo = b["promo_code"].as(Querious::Columnar::Utf8ViewArray)
+        oid = b["order_id"].as(Arrow::Int64Array)
+        amt = b["amount"].as(Arrow::Float64Array)
+        rush = b["rush"].as(Arrow::BooleanArray)
+        dpct = b["discount_pct"].as(Arrow::Float64Array)
+        promo = b["promo_code"].as(Arrow::Utf8ViewArray)
         read_logical_indices(b).each do |i|
           drows << {oid[i], amt[i], rush[i], dpct[i], promo[i]}
         end
@@ -618,10 +618,10 @@ begin
     begin
       rows = [] of {String?, String?, Int64?, Float64?}
       batches.each do |b|
-        cname = b["name"].as(Querious::Columnar::Utf8ViewArray)
-        rname = b["region_name"].as(Querious::Columnar::Utf8ViewArray)
-        cnt = b["paid_orders"].as(Querious::Columnar::Int64Array)
-        spend = b["total_spend"].as(Querious::Columnar::Float64Array)
+        cname = b["name"].as(Arrow::Utf8ViewArray)
+        rname = b["region_name"].as(Arrow::Utf8ViewArray)
+        cnt = b["paid_orders"].as(Arrow::Int64Array)
+        spend = b["total_spend"].as(Arrow::Float64Array)
         read_logical_indices(b).each do |i|
           rows << {cname[i], rname[i], cnt[i], spend[i]}
         end

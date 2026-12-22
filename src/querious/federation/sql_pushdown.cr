@@ -154,7 +154,7 @@ module Querious
 
       # Returns the dialect-specific SQL type name for `CAST(... AS <type>)`,
       # or `nil` if the type cannot be safely cast in SQL for this dialect.
-      def sql_type_name(dt : Columnar::DataType, dialect : SqlDialectKind) : String?
+      def sql_type_name(dt : Arrow::DataType, dialect : SqlDialectKind) : String?
         case dt.kind
         when .boolean?
           case dialect
@@ -549,8 +549,8 @@ module Querious
       end
 
       # Formats a `Timestamp` raw `Int64` value according to its `TimeUnit`.
-      def format_timestamp(value : Int64, unit : Columnar::TimeUnit?) : String
-        u = unit || Columnar::TimeUnit::Nanosecond
+      def format_timestamp(value : Int64, unit : Arrow::TimeUnit?) : String
+        u = unit || Arrow::TimeUnit::Nanosecond
         t = case u
             when .second?      then Time.unix(value).to_utc
             when .millisecond? then Time.unix_ms(value).to_utc
@@ -611,7 +611,7 @@ module Querious
 
         if dt.kind.decimal128?
           raw_dec = scalar.value.as(Int128)
-          formatted = Columnar::Decimal128Array.format_i128(raw_dec, dt.decimal_scale)
+          formatted = Arrow::Decimal128Array.format_i128(raw_dec, dt.decimal_scale)
           return SqlFragment.raw(formatted)
         end
 

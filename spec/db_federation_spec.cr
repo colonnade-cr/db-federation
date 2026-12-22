@@ -76,8 +76,8 @@ describe Querious::Federation::SqlPushdown do
   end
 
   it "skips unsupported expressions cleanly without corrupting parameters or pushing unsafe LIMIT" do
-    udf = Querious::BlockScalarUDF.new("is_special", Querious::Columnar::DataType.boolean) do |args, pool|
-      Querious::Columnar::BooleanArray.from_values(Array(Bool).new(args[0].length, true), pool: pool)
+    udf = Querious::BlockScalarUDF.new("is_special", Arrow::DataType.boolean) do |args, pool|
+      Arrow::BooleanArray.from_values(Array(Bool).new(args[0].length, true), pool: pool)
     end
     unsupported = Querious::ScalarUdfExpr.new(udf, [col("name")] of Querious::LogicalExpr)
     mixed_or = col("tier").eq("pro").or(unsupported)
@@ -136,14 +136,14 @@ describe Querious::Federation::DbTableProvider do
 
         schema = tbl.schema
         schema.column_names.should eq(["c_i64", "c_i32", "c_f64", "c_f32", "c_bool", "c_str"])
-        schema[0].data_type.should eq(Querious::Columnar::DataType.int64)
+        schema[0].data_type.should eq(Arrow::DataType.int64)
         schema[0].nullable?.should be_false
-        schema[1].data_type.should eq(Querious::Columnar::DataType.int32)
+        schema[1].data_type.should eq(Arrow::DataType.int32)
         schema[1].nullable?.should be_true
-        schema[2].data_type.should eq(Querious::Columnar::DataType.float64)
-        schema[3].data_type.should eq(Querious::Columnar::DataType.float32)
-        schema[4].data_type.should eq(Querious::Columnar::DataType.boolean)
-        schema[5].data_type.should eq(Querious::Columnar::DataType.utf8_view)
+        schema[2].data_type.should eq(Arrow::DataType.float64)
+        schema[3].data_type.should eq(Arrow::DataType.float32)
+        schema[4].data_type.should eq(Arrow::DataType.boolean)
+        schema[5].data_type.should eq(Arrow::DataType.utf8_view)
 
         batches = session.collect(session.sql("SELECT c_i64, c_i32, c_f64, c_f32, c_bool, c_str FROM typed_sample"))
         begin
@@ -151,20 +151,20 @@ describe Querious::Federation::DbTableProvider do
           batches.size.should eq(2)
 
           b0 = batches[0]
-          b0["c_i64"].as(Querious::Columnar::Int64Array)[0].should eq(100_i64)
-          b0["c_i32"].as(Querious::Columnar::Int32Array)[0].should eq(42_i32)
-          b0["c_f64"].as(Querious::Columnar::Float64Array)[0].should eq(3.14)
-          b0["c_f32"].as(Querious::Columnar::Float32Array)[0].should eq(1.5_f32)
-          b0["c_bool"].as(Querious::Columnar::BooleanArray)[0].should eq(true)
-          b0["c_str"].as(Querious::Columnar::Utf8ViewArray)[0].should eq("hello")
+          b0["c_i64"].as(Arrow::Int64Array)[0].should eq(100_i64)
+          b0["c_i32"].as(Arrow::Int32Array)[0].should eq(42_i32)
+          b0["c_f64"].as(Arrow::Float64Array)[0].should eq(3.14)
+          b0["c_f32"].as(Arrow::Float32Array)[0].should eq(1.5_f32)
+          b0["c_bool"].as(Arrow::BooleanArray)[0].should eq(true)
+          b0["c_str"].as(Arrow::Utf8ViewArray)[0].should eq("hello")
 
           b1 = batches[1]
-          b1["c_i64"].as(Querious::Columnar::Int64Array)[0].should eq(200_i64)
-          b1["c_i32"].as(Querious::Columnar::Int32Array)[0].should be_nil
-          b1["c_f64"].as(Querious::Columnar::Float64Array)[0].should be_nil
-          b1["c_f32"].as(Querious::Columnar::Float32Array)[0].should be_nil
-          b1["c_bool"].as(Querious::Columnar::BooleanArray)[0].should be_nil
-          b1["c_str"].as(Querious::Columnar::Utf8ViewArray)[0].should be_nil
+          b1["c_i64"].as(Arrow::Int64Array)[0].should eq(200_i64)
+          b1["c_i32"].as(Arrow::Int32Array)[0].should be_nil
+          b1["c_f64"].as(Arrow::Float64Array)[0].should be_nil
+          b1["c_f32"].as(Arrow::Float32Array)[0].should be_nil
+          b1["c_bool"].as(Arrow::BooleanArray)[0].should be_nil
+          b1["c_str"].as(Arrow::Utf8ViewArray)[0].should be_nil
         ensure
           batches.each(&.release)
         end
@@ -203,8 +203,8 @@ describe Querious::Federation::DbTableProvider do
           names = [] of String?
           scores = [] of Float64?
           batches.each do |b|
-            name_col = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            score_col = b["score"].as(Querious::Columnar::Float64Array)
+            name_col = b["name"].as(Arrow::Utf8ViewArray)
+            score_col = b["score"].as(Arrow::Float64Array)
             b.row_count.times do |i|
               names << name_col[i]
               scores << score_col[i]
@@ -232,10 +232,10 @@ describe Querious::Federation::DbTableProvider do
         users_tbl = session.register_sqlite("users", db, "users")
 
         # Register a UDF that cannot be pushed down to SQLite
-        session.register_udf("starts_with_a", Querious::Columnar::DataType.boolean, nullable: false) do |args, mem_pool|
-          arr = args[0].as(Querious::Columnar::Utf8ViewArray)
+        session.register_udf("starts_with_a", Arrow::DataType.boolean, nullable: false) do |args, mem_pool|
+          arr = args[0].as(Arrow::Utf8ViewArray)
           vals = Array(Bool).new(arr.length) { |i| (arr[i] || "").starts_with?("A") }
-          Querious::Columnar::BooleanArray.from_values(vals, pool: mem_pool)
+          Arrow::BooleanArray.from_values(vals, pool: mem_pool)
         end
 
         # Mixed filter: `tier = 'pro'` pushed down to SQLite, `starts_with_a(name)` stays residual
@@ -251,8 +251,8 @@ describe Querious::Federation::DbTableProvider do
           ids = [] of Int64?
           names = [] of String?
           batches.each do |b|
-            id_col = b["id"].as(Querious::Columnar::Int64Array)
-            name_col = b["name"].as(Querious::Columnar::Utf8ViewArray)
+            id_col = b["id"].as(Arrow::Int64Array)
+            name_col = b["name"].as(Arrow::Utf8ViewArray)
             b.row_count.times do |i|
               ids << id_col[i]
               names << name_col[i]
@@ -270,7 +270,7 @@ describe Querious::Federation::DbTableProvider do
           users_tbl.last_pushed_sql.not_nil!.should contain(%("region" IS NULL))
           names = [] of String?
           null_batches.each do |b|
-            c = b["name"].as(Querious::Columnar::Utf8ViewArray)
+            c = b["name"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| names << c[i] }
           end
           names.should eq(["Carol"])
@@ -282,7 +282,7 @@ describe Querious::Federation::DbTableProvider do
         count_batches = session.collect(session.sql("SELECT COUNT(*) AS cnt FROM users WHERE tier = 'pro'"))
         begin
           count_batches.size.should eq(1)
-          count_batches[0]["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(4_i64)
+          count_batches[0]["cnt"].as(Arrow::Int64Array)[0].should eq(4_i64)
         ensure
           count_batches.each(&.release)
         end
@@ -300,10 +300,10 @@ describe Querious::Federation::DbTableProvider do
         session = Querious::Session.new(runtime_env: env)
         users_tbl = session.register_sqlite("users", db, "users", batch_size: 2)
 
-        event_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("event_id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("user_id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("action", Querious::Columnar::DataType.utf8_view, nullable: false),
+        event_schema = Arrow::Schema.new([
+          Arrow::Field.new("event_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("user_id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("action", Arrow::DataType.utf8_view, nullable: false),
         ])
 
         ch = Channel(Querious::StreamMessage).new(4)
@@ -311,23 +311,23 @@ describe Querious::Federation::DbTableProvider do
 
         # Feed two live streaming micro-batches asynchronously
         spawn do
-          b1 = Querious::Columnar::RecordBatch.new(
+          b1 = Arrow::RecordBatch.new(
             event_schema,
             [
-              Querious::Columnar::Int64Array.from_values([101_i64, 102_i64], pool: pool),
-              Querious::Columnar::Int64Array.from_values([1_i64, 3_i64], pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(["purchase", "upgrade"], pool: pool),
-            ] of Querious::Columnar::ColumnArray
+              Arrow::Int64Array.from_values([101_i64, 102_i64], pool: pool),
+              Arrow::Int64Array.from_values([1_i64, 3_i64], pool: pool),
+              Arrow::Utf8ViewArray.from_values(["purchase", "upgrade"], pool: pool),
+            ] of Arrow::ColumnArray
           )
           ch.send(b1)
 
-          b2 = Querious::Columnar::RecordBatch.new(
+          b2 = Arrow::RecordBatch.new(
             event_schema,
             [
-              Querious::Columnar::Int64Array.from_values([103_i64, 104_i64], pool: pool),
-              Querious::Columnar::Int64Array.from_values([2_i64, 5_i64], pool: pool),
-              Querious::Columnar::Utf8ViewArray.from_values(["click", "purchase"], pool: pool),
-            ] of Querious::Columnar::ColumnArray
+              Arrow::Int64Array.from_values([103_i64, 104_i64], pool: pool),
+              Arrow::Int64Array.from_values([2_i64, 5_i64], pool: pool),
+              Arrow::Utf8ViewArray.from_values(["click", "purchase"], pool: pool),
+            ] of Arrow::ColumnArray
           )
           ch.send(b2)
           ch.send(Querious::EndOfStream.new)
@@ -352,11 +352,11 @@ describe Querious::Federation::DbTableProvider do
 
           enriched = [] of {Int64?, String?, String?, String?, Float64?}
           batches.each do |b|
-            eid = b["event_id"].as(Querious::Columnar::Int64Array)
-            act = b["action"].as(Querious::Columnar::Utf8ViewArray)
-            uname = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            tier = b["tier"].as(Querious::Columnar::Utf8ViewArray)
-            score = b["score"].as(Querious::Columnar::Float64Array)
+            eid = b["event_id"].as(Arrow::Int64Array)
+            act = b["action"].as(Arrow::Utf8ViewArray)
+            uname = b["name"].as(Arrow::Utf8ViewArray)
+            tier = b["tier"].as(Arrow::Utf8ViewArray)
+            score = b["score"].as(Arrow::Float64Array)
             b.row_count.times do |i|
               enriched << {eid[i], act[i], uname[i], tier[i], score[i]}
             end
@@ -394,10 +394,10 @@ describe Querious::Federation::DbTableProvider do
         begin
           stream = session.execute_stream(session.sql("SELECT id, label FROM items"))
           begin
-            first = stream.next_message.as(Querious::Columnar::RecordBatch)
+            first = stream.next_message.as(Arrow::RecordBatch)
             begin
               first.row_count.should eq(2)
-              first["id"].as(Querious::Columnar::Int64Array)[0].should eq(0_i64)
+              first["id"].as(Arrow::Int64Array)[0].should eq(0_i64)
             ensure
               first.release
             end
@@ -419,11 +419,11 @@ describe Querious::Federation::DbTableProvider do
       env = Querious::RuntimeEnv.new(memory_pool: pool)
       session = Querious::Session.new(runtime_env: env)
 
-      pg_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("tier", Querious::Columnar::DataType.utf8_view, nullable: false),
-        Querious::Columnar::Field.new("score", Querious::Columnar::DataType.float64, nullable: true),
+      pg_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("name", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("tier", Arrow::DataType.utf8_view, nullable: false),
+        Arrow::Field.new("score", Arrow::DataType.float64, nullable: true),
       ])
 
       pg_tbl = session.register_postgres(
@@ -470,9 +470,9 @@ describe Querious::Federation::DbTableProvider do
         # Decode error mid-batch releases all partially-built column builders cleanly
         db.exec("CREATE TABLE bad_rows (id INTEGER, num TEXT)")
         db.exec("INSERT INTO bad_rows VALUES (1, '10'), (2, 'not_a_number')")
-        bad_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("num", Querious::Columnar::DataType.int64, nullable: false),
+        bad_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("num", Arrow::DataType.int64, nullable: false),
         ])
         session.register_sqlite("bad_rows", db, "bad_rows", schema: bad_schema, batch_size: 10)
         expect_raises(ArgumentError) do

@@ -157,7 +157,7 @@ begin
     end
   end
 
-  pool = Querious::Columnar::MemoryPool.new
+  pool = Arrow::MemoryPool.new
   session = Querious::Session.new(runtime_env: Querious::RuntimeEnv.new(memory_pool: pool))
   session.register_sqlite("users", db, "users", batch_size: 2048)
 

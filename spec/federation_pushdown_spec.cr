@@ -52,13 +52,13 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
   it "maps PostgreSQL DATE, NUMERIC/DECIMAL, BYTEA, and Timestamp accurately" do
     tm = Querious::Federation::TypeMapping
 
-    tm.map_postgres_type("date", "date").should eq(Querious::Columnar::DataType.date32)
-    tm.map_postgres_type("bytea", "bytea").should eq(Querious::Columnar::DataType.binary_view)
-    tm.map_postgres_type("numeric", "numeric", 12, 2).should eq(Querious::Columnar::DataType.decimal128(12, 2))
-    tm.map_postgres_type("decimal", "numeric", nil, nil).should eq(Querious::Columnar::DataType.decimal128(38, 10))
-    tm.map_postgres_type("numeric", "numeric", 12, 2, numeric_as_float: true).should eq(Querious::Columnar::DataType.float64)
+    tm.map_postgres_type("date", "date").should eq(Arrow::DataType.date32)
+    tm.map_postgres_type("bytea", "bytea").should eq(Arrow::DataType.binary_view)
+    tm.map_postgres_type("numeric", "numeric", 12, 2).should eq(Arrow::DataType.decimal128(12, 2))
+    tm.map_postgres_type("decimal", "numeric", nil, nil).should eq(Arrow::DataType.decimal128(38, 10))
+    tm.map_postgres_type("numeric", "numeric", 12, 2, numeric_as_float: true).should eq(Arrow::DataType.float64)
     tm.map_postgres_type("timestamp without time zone", "timestamp").should eq(
-      Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond)
+      Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
     )
   end
 
@@ -67,16 +67,16 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
       t = Time.utc(2024, 6, 15, 12, 30, 45, nanosecond: 123_456_789)
 
       {
-        Querious::Columnar::TimeUnit::Second      => t.to_unix,
-        Querious::Columnar::TimeUnit::Millisecond => t.to_unix_ms,
-        Querious::Columnar::TimeUnit::Microsecond => t.to_unix * 1_000_000_i64 + 123_456_i64,
-        Querious::Columnar::TimeUnit::Nanosecond  => t.to_unix_ns.to_i64,
+        Arrow::TimeUnit::Second      => t.to_unix,
+        Arrow::TimeUnit::Millisecond => t.to_unix_ms,
+        Arrow::TimeUnit::Microsecond => t.to_unix * 1_000_000_i64 + 123_456_i64,
+        Arrow::TimeUnit::Nanosecond  => t.to_unix_ns.to_i64,
       }.each do |unit, expected|
-        dt = Querious::Columnar::DataType.timestamp(unit)
+        dt = Arrow::DataType.timestamp(unit)
         builder = Querious::Federation::DbScanExec::Int64ColumnBuilder.new(4, pool, dt)
         builder.append_value(t)
         builder.append_value(nil)
-        arr = builder.finish(pool).as(Querious::Columnar::Int64Array)
+        arr = builder.finish(pool).as(Arrow::Int64Array)
         begin
           arr.data_type.should eq(dt)
           arr[0].should eq(expected)
@@ -91,14 +91,14 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
   it "decodes PG::Numeric into Decimal128Array, Date32, BinaryView, and off-GC BooleanArray cleanly" do
     with_checked_pool do |pool|
       # Decimal128 from PG::Numeric + String + Int64 + Nil
-      dec_dt = Querious::Columnar::DataType.decimal128(12, 2)
+      dec_dt = Arrow::DataType.decimal128(12, 2)
       dec_b = Querious::Federation::DbScanExec::Decimal128ColumnBuilder.new(4, pool, dec_dt)
       pg_num = PG::Numeric.new(2_i16, 0_i16, 0_i16, 2_i16, [123_i16, 4500_i16])
       dec_b.append_value(pg_num)
       dec_b.append_value("-99.95")
       dec_b.append_value(42_i64)
       dec_b.append_value(nil)
-      dec_arr = dec_b.finish(pool).as(Querious::Columnar::Decimal128Array)
+      dec_arr = dec_b.finish(pool).as(Arrow::Decimal128Array)
       begin
         dec_arr.format_value(0).should eq("123.45")
         dec_arr.format_value(1).should eq("-99.95")
@@ -109,11 +109,11 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
       end
 
       # Date32 from Time + ISO String + Nil
-      d32_b = Querious::Federation::DbScanExec::Date32ColumnBuilder.new(4, pool, Querious::Columnar::DataType.date32)
+      d32_b = Querious::Federation::DbScanExec::Date32ColumnBuilder.new(4, pool, Arrow::DataType.date32)
       d32_b.append_value(Time.utc(2024, 1, 15))
       d32_b.append_value("1970-01-02")
       d32_b.append_value(nil)
-      d32_arr = d32_b.finish(pool).as(Querious::Columnar::Int32Array)
+      d32_arr = d32_b.finish(pool).as(Arrow::Int32Array)
       begin
         d32_arr[0].should eq((Time.utc(2024, 1, 15).to_unix // 86_400_i64).to_i32)
         d32_arr[1].should eq(1_i32)
@@ -127,7 +127,7 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
       bin_b.append_value(Bytes[0xde, 0xad, 0xbe, 0xef])
       bin_b.append_value("0123456789abcdef_outline_bytes".to_slice)
       bin_b.append_value(nil)
-      bin_arr = bin_b.finish(pool).as(Querious::Columnar::BinaryViewArray)
+      bin_arr = bin_b.finish(pool).as(Arrow::BinaryViewArray)
       begin
         bin_arr[0].should eq(Bytes[0xde, 0xad, 0xbe, 0xef])
         bin_arr[1].should eq("0123456789abcdef_outline_bytes".to_slice)
@@ -148,22 +148,22 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
 
         session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
         tbl = session.register_sqlite("media", db, "media")
-        tbl.schema.field("created").data_type.should eq(Querious::Columnar::DataType.date32)
-        tbl.schema.field("payload").data_type.should eq(Querious::Columnar::DataType.binary_view)
-        tbl.schema.field("ok").data_type.should eq(Querious::Columnar::DataType.boolean)
+        tbl.schema.field("created").data_type.should eq(Arrow::DataType.date32)
+        tbl.schema.field("payload").data_type.should eq(Arrow::DataType.binary_view)
+        tbl.schema.field("ok").data_type.should eq(Arrow::DataType.boolean)
 
         batches = session.collect(session.sql("SELECT id, created, payload, ok FROM media ORDER BY id ASC"))
         begin
           batches.size.should eq(1)
           b = batches[0]
-          b["created"].as(Querious::Columnar::Int32Array)[0].should eq(
+          b["created"].as(Arrow::Int32Array)[0].should eq(
             (Time.utc(2024, 3, 20).to_unix // 86_400_i64).to_i32
           )
-          b["created"].as(Querious::Columnar::Int32Array)[1].should be_nil
-          b["payload"].as(Querious::Columnar::BinaryViewArray)[0].should eq(Bytes[1, 2, 3, 4])
-          b["payload"].as(Querious::Columnar::BinaryViewArray)[1].should be_nil
-          b["ok"].as(Querious::Columnar::BooleanArray)[0].should eq(true)
-          b["ok"].as(Querious::Columnar::BooleanArray)[1].should eq(false)
+          b["created"].as(Arrow::Int32Array)[1].should be_nil
+          b["payload"].as(Arrow::BinaryViewArray)[0].should eq(Bytes[1, 2, 3, 4])
+          b["payload"].as(Arrow::BinaryViewArray)[1].should be_nil
+          b["ok"].as(Arrow::BooleanArray)[0].should eq(true)
+          b["ok"].as(Arrow::BooleanArray)[1].should eq(false)
         ensure
           batches.each(&.release)
         end
@@ -211,7 +211,7 @@ describe "Querious::Federation::SqlPushdown expanded expressions & dialects" do
     ch_like.should eq(%((`name` ILIKE ?)))
 
     # CAST, CASE WHEN, ScalarUdfExpr (LOWER, UPPER, COALESCE, NULLIF, MOD)
-    cast_expr = col("score").cast(Querious::Columnar::DataType.int64).gt(80_i64)
+    cast_expr = col("score").cast(Arrow::DataType.int64).gt(80_i64)
     pg_cast, _, _ = sp.translate_filters([cast_expr], Querious::Federation::SqlDialectKind::Postgres)
     pg_cast.should eq(%((CAST("score" AS BIGINT) > $1)))
 
@@ -230,8 +230,8 @@ describe "Querious::Federation::SqlPushdown expanded expressions & dialects" do
     case_sql.should eq(%((CASE WHEN ("tier" = ?) THEN ? ELSE ? END = ?)))
     case_params.should eq(["pro", 1_i64, 0_i64, 1_i64] of DB::Any)
 
-    lower_udf = Querious::BlockScalarUDF.new("lower", Querious::Columnar::DataType.utf8_view) { |args, _| args[0].retain }
-    mod_udf = Querious::BlockScalarUDF.new("mod", Querious::Columnar::DataType.int64) { |args, _| args[0].retain }
+    lower_udf = Querious::BlockScalarUDF.new("lower", Arrow::DataType.utf8_view) { |args, _| args[0].retain }
+    mod_udf = Querious::BlockScalarUDF.new("mod", Arrow::DataType.int64) { |args, _| args[0].retain }
     udf_pred = Querious::ScalarUdfExpr.new(lower_udf, [col("name")] of Querious::LogicalExpr).eq("alice")
       .and(Querious::ScalarUdfExpr.new(mod_udf, [col("id"), lit(2_i64)] of Querious::LogicalExpr).eq(0_i64))
     udf_sql, udf_params, full_u = sp.translate_filters([udf_pred], Querious::Federation::SqlDialectKind::Postgres)
@@ -321,9 +321,9 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           rows = [] of {String?, Int64?, Int64?}
           batches.each do |b|
-            t = b["tier"].as(Querious::Columnar::Utf8ViewArray)
-            c = b["cnt"].as(Querious::Columnar::Int64Array)
-            nn = b["non_null_scores"].as(Querious::Columnar::Int64Array)
+            t = b["tier"].as(Arrow::Utf8ViewArray)
+            c = b["cnt"].as(Arrow::Int64Array)
+            nn = b["non_null_scores"].as(Arrow::Int64Array)
             b.row_count.times { |i| rows << {t[i], c[i], nn[i]} }
           end
           # Sorted by cnt DESC, tier ASC: (pro, 4), (enterprise, 1), (free, 1) -> OFFSET 1 LIMIT 2 => enterprise, free
@@ -367,8 +367,8 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           res = [] of {String?, Float64?}
           batches.each do |b|
-            nc = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            tc = b["total"].as(Querious::Columnar::Float64Array)
+            nc = b["name"].as(Arrow::Utf8ViewArray)
+            tc = b["total"].as(Arrow::Float64Array)
             b.row_count.times { |i| res << {nc[i], tc[i]} }
           end
           res.should eq([
@@ -394,8 +394,8 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           lrows = [] of {String?, Int64?}
           batches_l.each do |b|
-            nc = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            oc = b["order_id"].as(Querious::Columnar::Int64Array)
+            nc = b["name"].as(Arrow::Utf8ViewArray)
+            oc = b["order_id"].as(Arrow::Int64Array)
             b.row_count.times { |i| lrows << {nc[i], oc[i]} }
           end
           lrows.should eq([
@@ -415,8 +415,8 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           rrows = [] of {String?, Int64?}
           batches_r.each do |b|
-            nc = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            oc = b["order_id"].as(Querious::Columnar::Int64Array)
+            nc = b["name"].as(Arrow::Utf8ViewArray)
+            oc = b["order_id"].as(Arrow::Int64Array)
             b.row_count.times { |i| rrows << {nc[i], oc[i]} }
           end
           rrows.last.should eq({nil, 105_i64})
@@ -432,7 +432,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         batches_f = session.collect(session.sql(full_sql))
         begin
           # 4 matched + 3 unmatched users (Dave, Eve, Frank) + 1 orphan order (105) = 8
-          batches_f[0]["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(8_i64)
+          batches_f[0]["cnt"].as(Arrow::Int64Array)[0].should eq(8_i64)
         ensure
           batches_f.each(&.release)
         end
@@ -444,7 +444,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         cross_phys.explain.should_not contain("CrossJoinExec")
         batches_c = session.collect(session.sql(cross_sql))
         begin
-          batches_c[0]["cnt"].as(Querious::Columnar::Int64Array)[0].should eq(30_i64)
+          batches_c[0]["cnt"].as(Arrow::Int64Array)[0].should eq(30_i64)
         ensure
           batches_c.each(&.release)
         end
@@ -472,7 +472,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           tiers = [] of String?
           batches.each do |b|
-            tc = b["tier"].as(Querious::Columnar::Utf8ViewArray)
+            tc = b["tier"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| tiers << tc[i] }
           end
           tiers.should eq(["free", "pro"])
@@ -502,8 +502,8 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           out = [] of {String?, String?}
           batches2.each do |b|
-            nc = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            bc = b["band"].as(Querious::Columnar::Utf8ViewArray)
+            nc = b["name"].as(Arrow::Utf8ViewArray)
+            bc = b["band"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| out << {nc[i], bc[i]} }
           end
           # Alice (95.5 -> top), Dave (75.0 -> mid), Eve (91.0 -> top)
@@ -542,8 +542,8 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           rows = [] of {String?, String?}
           batches.each do |b|
-            nc = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            nt = b["note"].as(Querious::Columnar::Utf8ViewArray)
+            nc = b["name"].as(Arrow::Utf8ViewArray)
+            nt = b["note"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| rows << {nc[i], nt[i]} }
           end
           rows.should eq([{"Alice", "vip"}, {"Carol", "beta"}])
@@ -557,7 +557,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         pct_phys.explain.should contain("HashAggregateExec")
         pct_batches = session.collect(session.sql(pct_sql))
         begin
-          pct_batches[0]["p50"].as(Querious::Columnar::Float64Array)[0].not_nil!.should be_close(82.0, 0.01)
+          pct_batches[0]["p50"].as(Arrow::Float64Array)[0].not_nil!.should be_close(82.0, 0.01)
         ensure
           pct_batches.each(&.release)
         end
@@ -570,7 +570,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         begin
           rns = [] of Int64?
           win_batches.each do |b|
-            c = b["rn"].as(Querious::Columnar::Int64Array)
+            c = b["rn"].as(Arrow::Int64Array)
             b.row_count.times { |i| rns << c[i] }
           end
           rns.should eq([1_i64, 2_i64, 3_i64, 4_i64])
@@ -587,14 +587,14 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
   it "generates sequential $1/$2/$3 Postgres SQL for federated joins, aggregates, and HAVING" do
     with_checked_pool do |pool|
       session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
-      u_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("tier", Querious::Columnar::DataType.utf8_view, nullable: false),
+      u_schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("tier", Arrow::DataType.utf8_view, nullable: false),
       ])
-      o_schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("user_id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("amount", Querious::Columnar::DataType.float64, nullable: false),
-        Querious::Columnar::Field.new("status", Querious::Columnar::DataType.utf8_view, nullable: false),
+      o_schema = Arrow::Schema.new([
+        Arrow::Field.new("user_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("amount", Arrow::DataType.float64, nullable: false),
+        Arrow::Field.new("status", Arrow::DataType.utf8_view, nullable: false),
       ])
 
       uri = "postgres://localhost:5432/analytics"
@@ -659,8 +659,8 @@ describe "Querious::Federation Catalog Auto-Discovery, Custom SQL Queries, and T
         begin
           rows = [] of {String?, Float64?}
           batches.each do |b|
-            nc = b["name"].as(Querious::Columnar::Utf8ViewArray)
-            tc = b["total"].as(Querious::Columnar::Float64Array)
+            nc = b["name"].as(Arrow::Utf8ViewArray)
+            tc = b["total"].as(Arrow::Float64Array)
             b.row_count.times { |i| rows << {nc[i], tc[i]} }
           end
           rows.should eq([{"Alice", 200.0}, {"Carol", 200.0}])
@@ -691,7 +691,7 @@ describe "Querious::Federation Catalog Auto-Discovery, Custom SQL Queries, and T
         )
 
         qtbl.schema.column_names.should eq(["name", "score"])
-        qtbl.schema.field("score").data_type.should eq(Querious::Columnar::DataType.float64)
+        qtbl.schema.field("score").data_type.should eq(Arrow::DataType.float64)
 
         batches = session.collect(
           session.sql("SELECT name FROM high_earners WHERE score >= 90 ORDER BY name ASC")
@@ -699,7 +699,7 @@ describe "Querious::Federation Catalog Auto-Discovery, Custom SQL Queries, and T
         begin
           names = [] of String?
           batches.each do |b|
-            nc = b["name"].as(Querious::Columnar::Utf8ViewArray)
+            nc = b["name"].as(Arrow::Utf8ViewArray)
             b.row_count.times { |i| names << nc[i] }
           end
           names.should eq(["Alice", "Eve"])
@@ -708,9 +708,9 @@ describe "Querious::Federation Catalog Auto-Discovery, Custom SQL Queries, and T
         end
 
         # Postgres custom SQL query renumbers outer filter parameters after inner $1
-        pg_schema = Querious::Columnar::Schema.new([
-          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-          Querious::Columnar::Field.new("score", Querious::Columnar::DataType.float64, nullable: false),
+        pg_schema = Arrow::Schema.new([
+          Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+          Arrow::Field.new("score", Arrow::DataType.float64, nullable: false),
         ])
         pg_q = session.register_postgres_query(
           "pg_custom",

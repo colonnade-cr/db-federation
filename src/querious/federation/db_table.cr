@@ -1,6 +1,7 @@
 require "db"
 require "sqlite3"
 require "pg"
+require "sync"
 require "querious-engine"
 require "./sql_pushdown"
 
@@ -10,31 +11,31 @@ module Querious
     module TypeMapping
       extend self
 
-      def map_sqlite_type(raw_type : String) : Columnar::DataType
+      def map_sqlite_type(raw_type : String) : Arrow::DataType
         upper = raw_type.strip.upcase
-        return Columnar::DataType.utf8_view if upper.empty?
+        return Arrow::DataType.utf8_view if upper.empty?
 
         if upper.includes?("BOOL")
-          Columnar::DataType.boolean
+          Arrow::DataType.boolean
         elsif upper == "INT4" || upper == "INT32"
-          Columnar::DataType.int32
+          Arrow::DataType.int32
         elsif upper.includes?("INT")
-          Columnar::DataType.int64
+          Arrow::DataType.int64
         elsif upper == "FLOAT4" || upper == "FLOAT32"
-          Columnar::DataType.float32
+          Arrow::DataType.float32
         elsif upper.includes?("REAL") || upper.includes?("FLOA") || upper.includes?("DOUB") ||
               upper.includes?("NUM") || upper.includes?("DEC")
-          Columnar::DataType.float64
+          Arrow::DataType.float64
         elsif upper.includes?("BLOB") || upper.includes?("BINARY")
-          Columnar::DataType.binary_view
+          Arrow::DataType.binary_view
         elsif upper == "DATE"
-          Columnar::DataType.date32
+          Arrow::DataType.date32
         elsif upper.includes?("TIMESTAMP") || upper.includes?("DATETIME")
-          Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
+          Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
         elsif upper.includes?("CHAR") || upper.includes?("CLOB") || upper.includes?("TEXT") || upper.includes?("STR")
-          Columnar::DataType.utf8_view
+          Arrow::DataType.utf8_view
         else
-          Columnar::DataType.utf8_view
+          Arrow::DataType.utf8_view
         end
       end
 
@@ -44,36 +45,36 @@ module Querious
         numeric_precision : Int32? = nil,
         numeric_scale : Int32? = nil,
         numeric_as_float : Bool = false,
-      ) : Columnar::DataType
+      ) : Arrow::DataType
         dt = data_type.strip.downcase
         udt = udt_name.strip.downcase
 
         if dt == "boolean" || udt == "bool"
-          Columnar::DataType.boolean
+          Arrow::DataType.boolean
         elsif dt == "smallint" || dt == "integer" || udt == "int2" || udt == "int4"
-          Columnar::DataType.int32
+          Arrow::DataType.int32
         elsif dt == "bigint" || udt == "int8"
-          Columnar::DataType.int64
+          Arrow::DataType.int64
         elsif dt == "real" || udt == "float4"
-          Columnar::DataType.float32
+          Arrow::DataType.float32
         elsif dt == "double precision" || dt == "money" || udt == "float8"
-          Columnar::DataType.float64
+          Arrow::DataType.float64
         elsif dt == "numeric" || dt == "decimal" || udt == "numeric"
           if numeric_as_float
-            Columnar::DataType.float64
+            Arrow::DataType.float64
           else
             prec = (numeric_precision || 38).clamp(1, 38)
             sc = (numeric_scale || 10).clamp(0, prec)
-            Columnar::DataType.decimal128(prec, sc)
+            Arrow::DataType.decimal128(prec, sc)
           end
         elsif dt == "date" || udt == "date"
-          Columnar::DataType.date32
+          Arrow::DataType.date32
         elsif dt == "bytea" || udt == "bytea"
-          Columnar::DataType.binary_view
+          Arrow::DataType.binary_view
         elsif dt.starts_with?("timestamp") || udt == "timestamp" || udt == "timestamptz"
-          Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
+          Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
         else
-          Columnar::DataType.utf8_view
+          Arrow::DataType.utf8_view
         end
       end
     end
@@ -89,11 +90,11 @@ module Querious
       getter source_id : String
       getter? numeric_as_float : Bool
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @db : DB::Database?
       @uri : String?
       @owns_db : Bool
-      @schema : Columnar::Schema?
+      @schema : Arrow::Schema?
       @closed = false
       @last_pushed_sql : String? = nil
       @last_pushed_params : Array(DB::Any) = [] of DB::Any
@@ -102,7 +103,7 @@ module Querious
         db_or_uri : DB::Database | String,
         @remote_table : String,
         @dialect : SqlDialectKind,
-        schema : Columnar::Schema? = nil,
+        schema : Arrow::Schema? = nil,
         @batch_size : Int32 = 8_192,
         source_id : String? = nil,
         @numeric_as_float : Bool = false,
@@ -123,15 +124,15 @@ module Querious
       end
 
       def last_pushed_sql : String?
-        @mutex.synchronize { @last_pushed_sql }
+        @mutex.read { @last_pushed_sql }
       end
 
       def last_pushed_params : Array(DB::Any)
-        @mutex.synchronize { @last_pushed_params.dup }
+        @mutex.read { @last_pushed_params.dup }
       end
 
       def record_pushed_sql(sql : String, params : Array(DB::Any)) : Nil
-        @mutex.synchronize do
+        @mutex.write do
           @last_pushed_sql = sql
           @last_pushed_params = params.dup
         end
@@ -139,7 +140,13 @@ module Querious
 
       # Returns the active `DB::Database`, lazily opening the URI connection if needed.
       def database : DB::Database
-        @mutex.synchronize do
+        @mutex.read do
+          raise Querious::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
+          if db = @db
+            return db
+          end
+        end
+        @mutex.write do
           raise Querious::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
           if db = @db
             db
@@ -155,7 +162,7 @@ module Querious
       # Closes the underlying `DB::Database` if it was opened from a URI by this provider.
       # Safe to call multiple times; does not close caller-owned `DB::Database` handles.
       def close : Nil
-        @mutex.synchronize do
+        @mutex.write do
           return if @closed
           @closed = true
           if @owns_db
@@ -166,12 +173,12 @@ module Querious
       end
 
       # Returns the explicit schema if supplied, or auto-introspects the remote table schema.
-      def schema : Columnar::Schema
-        if existing = @mutex.synchronize { @schema }
+      def schema : Arrow::Schema
+        if existing = @mutex.read { @schema }
           return existing
         end
         introspected = introspect_schema
-        @mutex.synchronize do
+        @mutex.write do
           @schema ||= introspected
         end
       end
@@ -219,7 +226,7 @@ module Querious
         )
       end
 
-      private def introspect_schema : Columnar::Schema
+      private def introspect_schema : Arrow::Schema
         case @dialect
         when .sqlite?
           introspect_sqlite_schema
@@ -230,7 +237,7 @@ module Querious
         end
       end
 
-      private def introspect_sqlite_schema : Columnar::Schema
+      private def introspect_sqlite_schema : Arrow::Schema
         parts = @remote_table.split('.', 2)
         pragma_sql = if parts.size == 2
                        "PRAGMA #{SqlPushdown.quote_identifier(parts[0], @dialect)}.table_info(#{SqlPushdown.quote_identifier(parts[1], @dialect)})"
@@ -238,7 +245,7 @@ module Querious
                        "PRAGMA table_info(#{SqlPushdown.quote_identifier(@remote_table, @dialect)})"
                      end
 
-        fields = [] of Columnar::Field
+        fields = [] of Arrow::Field
         database.query(pragma_sql) do |rs|
           rs.each do
             _cid = rs.read(Int64)
@@ -249,17 +256,17 @@ module Querious
             _pk = rs.read(Int64)
 
             dt = TypeMapping.map_sqlite_type(col_type)
-            fields << Columnar::Field.new(col_name, dt, nullable: notnull == 0)
+            fields << Arrow::Field.new(col_name, dt, nullable: notnull == 0)
           end
         end
 
         if fields.empty?
           raise SchemaError.new("SQLite table #{@remote_table.inspect} not found or has no columns")
         end
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
 
-      private def introspect_postgres_schema : Columnar::Schema
+      private def introspect_postgres_schema : Arrow::Schema
         parts = @remote_table.split('.', 2)
         pg_schema, pg_table = if parts.size == 2
                                 {parts[0], parts[1]}
@@ -274,7 +281,7 @@ module Querious
           ORDER BY ordinal_position
         SQL
 
-        fields = [] of Columnar::Field
+        fields = [] of Arrow::Field
         database.query(query, pg_schema, pg_table) do |rs|
           rs.each do
             col_name = rs.read(String)
@@ -285,14 +292,14 @@ module Querious
             num_scale = rs.read(Int32?)
 
             dt = TypeMapping.map_postgres_type(data_type, udt_name, num_prec, num_scale, @numeric_as_float)
-            fields << Columnar::Field.new(col_name, dt, nullable: is_nullable.upcase != "NO")
+            fields << Arrow::Field.new(col_name, dt, nullable: is_nullable.upcase != "NO")
           end
         end
 
         if fields.empty?
           raise SchemaError.new("PostgreSQL table #{@remote_table.inspect} not found or has no columns")
         end
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
     end
 
@@ -301,7 +308,7 @@ module Querious
       def initialize(
         db_or_uri : DB::Database | String,
         remote_table : String,
-        schema : Columnar::Schema? = nil,
+        schema : Arrow::Schema? = nil,
         batch_size : Int32 = 8_192,
         source_id : String? = nil,
       )
@@ -314,7 +321,7 @@ module Querious
       def initialize(
         db_or_uri : DB::Database | String,
         remote_table : String,
-        schema : Columnar::Schema? = nil,
+        schema : Arrow::Schema? = nil,
         batch_size : Int32 = 8_192,
         source_id : String? = nil,
         numeric_as_float : Bool = false,
@@ -336,14 +343,14 @@ module Querious
     # on demand in `batch_size` chunks, and synchronously closes `DB::ResultSet`
     # on completion, error, or early cancellation.
     class DbResultStream < RecordBatchStream
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
 
       @db_proc : Proc(DB::Database)
       @sql : String
       @params : Array(DB::Any)
       @batch_size : Int32
       @fetch : Int64?
-      @pool : Columnar::MemoryPool
+      @pool : Arrow::MemoryPool
       @cancellation : CancellationToken
 
       @rs : DB::ResultSet? = nil
@@ -355,12 +362,12 @@ module Querious
 
       def initialize(
         @db_proc : Proc(DB::Database),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @sql : String,
         @params : Array(DB::Any),
         @batch_size : Int32,
         @fetch : Int64?,
-        @pool : Columnar::MemoryPool,
+        @pool : Arrow::MemoryPool,
         @cancellation : CancellationToken,
       )
       end
@@ -457,7 +464,7 @@ module Querious
     # federated `DB::Database` and streams rows in off-GC `RecordBatch` chunks.
     class DbScanExec < ExecutionPlan
       getter provider : DbTableProvider
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter pushed_sql : String
       getter pushed_params : Array(DB::Any)
       getter batch_size : Int32
@@ -467,7 +474,7 @@ module Querious
 
       def initialize(
         @provider : DbTableProvider,
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @pushed_sql : String,
         @pushed_params : Array(DB::Any),
         @batch_size : Int32 = 8_192,
@@ -519,11 +526,11 @@ module Querious
       # returned `false` (so callers never invoke `move_next` again after EOF).
       def self.read_next_batch(
         rs : DB::ResultSet,
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         max_rows : Int32,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         cancellation : CancellationToken,
-      ) : {Columnar::RecordBatch?, Bool}
+      ) : {Arrow::RecordBatch?, Bool}
         return {nil, true} if cancellation.cancelled? || max_rows <= 0
         return {nil, true} unless rs.move_next
 
@@ -539,12 +546,12 @@ module Querious
             end
             row_count += 1
           end
-          return {Columnar::RecordBatch.new(schema, [] of Columnar::ColumnArray, row_count), exhausted}
+          return {Arrow::RecordBatch.new(schema, [] of Arrow::ColumnArray, row_count), exhausted}
         end
 
         init_cap = Math.min(max_rows, 256)
         builders = Array(ColumnBuilder).new(schema.size)
-        cols = Array(Columnar::ColumnArray).new(schema.size)
+        cols = Array(Arrow::ColumnArray).new(schema.size)
 
         begin
           schema.fields.each do |field|
@@ -575,7 +582,7 @@ module Querious
             cols << builder.finish(pool)
           end
 
-          {Columnar::RecordBatch.new(schema, cols, row_count), exhausted}
+          {Arrow::RecordBatch.new(schema, cols, row_count), exhausted}
         rescue ex
           cols.each(&.release)
           builders.each(&.release)
@@ -591,10 +598,10 @@ module Querious
         @released = false
 
         abstract def append_from(rs : DB::ResultSet) : Nil
-        abstract def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        abstract def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
         abstract def release_resources : Nil
 
-        def finish(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           arr = finish_array(pool)
           @finished = true
           arr
@@ -623,9 +630,9 @@ module Querious
         end
 
         def self.for_type(
-          dt : Columnar::DataType,
+          dt : Arrow::DataType,
           initial_capacity : Int32,
-          pool : Columnar::MemoryPool,
+          pool : Arrow::MemoryPool,
         ) : ColumnBuilder
           case dt.kind
           when .int64?, .timestamp?, .duration?
@@ -665,11 +672,11 @@ module Querious
       end
 
       class Int64ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(Int64)
-        @data_type : Columnar::DataType
+        @builder : Arrow::PrimitiveArrayBuilder(Int64)
+        @data_type : Arrow::DataType
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, @data_type : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Int64).new(cap, pool: pool, data_type: @data_type)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, @data_type : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(Int64).new(cap, pool: pool, data_type: @data_type)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -705,7 +712,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -714,7 +721,7 @@ module Querious
         end
 
         private def time_to_unit_i64(t : Time) : Int64
-          unit = @data_type.time_unit || Columnar::TimeUnit::Nanosecond
+          unit = @data_type.time_unit || Arrow::TimeUnit::Nanosecond
           case unit
           when .second?
             t.to_unix
@@ -728,7 +735,7 @@ module Querious
         end
 
         private def span_to_unit_i64(s : Time::Span) : Int64
-          unit = @data_type.time_unit || Columnar::TimeUnit::Nanosecond
+          unit = @data_type.time_unit || Arrow::TimeUnit::Nanosecond
           case unit
           when .second?
             s.total_seconds.to_i64
@@ -761,10 +768,10 @@ module Querious
       class Date32ColumnBuilder < ColumnBuilder
         SECS_PER_DAY = 86_400_i64
 
-        @builder : Columnar::PrimitiveArrayBuilder(Int32)
+        @builder : Arrow::PrimitiveArrayBuilder(Int32)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Int32).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(Int32).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -796,7 +803,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -806,10 +813,10 @@ module Querious
       end
 
       class Decimal128ColumnBuilder < ColumnBuilder
-        @builder : Columnar::Decimal128ArrayBuilder
+        @builder : Arrow::Decimal128ArrayBuilder
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::Decimal128ArrayBuilder.new(dt, initial_capacity: cap, pool: pool)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::Decimal128ArrayBuilder.new(dt, initial_capacity: cap, pool: pool)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -840,7 +847,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -850,10 +857,10 @@ module Querious
       end
 
       class Int32ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(Int32)
+        @builder : Arrow::PrimitiveArrayBuilder(Int32)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Int32).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(Int32).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -877,7 +884,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -887,10 +894,10 @@ module Querious
       end
 
       class Int16ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(Int16)
+        @builder : Arrow::PrimitiveArrayBuilder(Int16)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Int16).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(Int16).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -910,7 +917,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -920,10 +927,10 @@ module Querious
       end
 
       class Int8ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(Int8)
+        @builder : Arrow::PrimitiveArrayBuilder(Int8)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Int8).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(Int8).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -943,7 +950,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -953,10 +960,10 @@ module Querious
       end
 
       class UInt64ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(UInt64)
+        @builder : Arrow::PrimitiveArrayBuilder(UInt64)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(UInt64).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(UInt64).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -974,7 +981,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -984,10 +991,10 @@ module Querious
       end
 
       class UInt32ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(UInt32)
+        @builder : Arrow::PrimitiveArrayBuilder(UInt32)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(UInt32).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(UInt32).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1005,7 +1012,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -1015,10 +1022,10 @@ module Querious
       end
 
       class UInt16ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(UInt16)
+        @builder : Arrow::PrimitiveArrayBuilder(UInt16)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(UInt16).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(UInt16).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1036,7 +1043,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -1046,10 +1053,10 @@ module Querious
       end
 
       class UInt8ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(UInt8)
+        @builder : Arrow::PrimitiveArrayBuilder(UInt8)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(UInt8).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(UInt8).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1067,7 +1074,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -1077,10 +1084,10 @@ module Querious
       end
 
       class Float64ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(Float64)
+        @builder : Arrow::PrimitiveArrayBuilder(Float64)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Float64).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(Float64).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1100,7 +1107,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -1110,10 +1117,10 @@ module Querious
       end
 
       class Float32ColumnBuilder < ColumnBuilder
-        @builder : Columnar::PrimitiveArrayBuilder(Float32)
+        @builder : Arrow::PrimitiveArrayBuilder(Float32)
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool, dt : Columnar::DataType)
-          @builder = Columnar::PrimitiveArrayBuilder(Float32).new(cap, pool: pool, data_type: dt)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool, dt : Arrow::DataType)
+          @builder = Arrow::PrimitiveArrayBuilder(Float32).new(cap, pool: pool, data_type: dt)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1133,7 +1140,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -1144,10 +1151,10 @@ module Querious
 
       # Off-GC bit-packed boolean column builder (zero GC Array(Bool?) overhead).
       class BooleanColumnBuilder < ColumnBuilder
-        @builder : Columnar::BooleanArrayBuilder
+        @builder : Arrow::BooleanArrayBuilder
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool)
-          @builder = Columnar::BooleanArrayBuilder.new(cap, pool: pool)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool)
+          @builder = Arrow::BooleanArrayBuilder.new(cap, pool: pool)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1172,7 +1179,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -1182,10 +1189,10 @@ module Querious
       end
 
       class Utf8ColumnBuilder < ColumnBuilder
-        @builder : Columnar::Utf8ViewArrayBuilder
+        @builder : Arrow::Utf8ViewArrayBuilder
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool)
-          @builder = Columnar::Utf8ViewArrayBuilder.new(cap, pool: pool)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool)
+          @builder = Arrow::Utf8ViewArrayBuilder.new(cap, pool: pool)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1201,7 +1208,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 
@@ -1211,10 +1218,10 @@ module Querious
       end
 
       class BinaryViewColumnBuilder < ColumnBuilder
-        @builder : Columnar::BinaryViewArrayBuilder
+        @builder : Arrow::BinaryViewArrayBuilder
 
-        def initialize(cap : Int32, pool : Columnar::MemoryPool)
-          @builder = Columnar::BinaryViewArrayBuilder.new(cap, pool: pool)
+        def initialize(cap : Int32, pool : Arrow::MemoryPool)
+          @builder = Arrow::BinaryViewArrayBuilder.new(cap, pool: pool)
         end
 
         def append_from(rs : DB::ResultSet) : Nil
@@ -1234,7 +1241,7 @@ module Querious
           end
         end
 
-        def finish_array(pool : Columnar::MemoryPool) : Columnar::ColumnArray
+        def finish_array(pool : Arrow::MemoryPool) : Arrow::ColumnArray
           @builder.finish
         end
 

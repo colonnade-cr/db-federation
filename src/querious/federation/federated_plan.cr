@@ -1,6 +1,7 @@
 require "db"
 require "sqlite3"
 require "pg"
+require "sync"
 require "querious-engine"
 require "./sql_pushdown"
 require "./db_table"
@@ -10,7 +11,7 @@ module Querious
     # Physical execution operator for a whole pushed-down federated SQL subplan
     # (aggregates, same-source joins, sorts, limits/offsets, distinct, or custom SQL).
     class FederatedPlanExec < ExecutionPlan
-      getter schema : Columnar::Schema
+      getter schema : Arrow::Schema
       getter dialect : SqlDialectKind
       getter pushed_sql : String
       getter pushed_params : Array(DB::Any)
@@ -21,7 +22,7 @@ module Querious
 
       def initialize(
         @db_proc : Proc(DB::Database),
-        @schema : Columnar::Schema,
+        @schema : Arrow::Schema,
         @dialect : SqlDialectKind,
         @pushed_sql : String,
         @pushed_params : Array(DB::Any),
@@ -82,12 +83,12 @@ module Querious
       getter source_id : String
       getter? numeric_as_float : Bool
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @db : DB::Database?
       @uri : String?
       @owns_db : Bool
       @source_providers : Array(DbTableProvider)
-      @schema : Columnar::Schema?
+      @schema : Arrow::Schema?
       @closed = false
       @last_pushed_sql : String? = nil
       @last_pushed_params : Array(DB::Any) = [] of DB::Any
@@ -98,7 +99,7 @@ module Querious
         sql : String,
         @dialect : SqlDialectKind,
         @params : Array(DB::Any) = [] of DB::Any,
-        schema : Columnar::Schema? = nil,
+        schema : Arrow::Schema? = nil,
         @batch_size : Int32 = 8_192,
         source_id : String? = nil,
         @numeric_as_float : Bool = false,
@@ -128,7 +129,7 @@ module Querious
         primary_provider : DbTableProvider,
         sql : String,
         params : Array(DB::Any),
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         source_providers : Array(DbTableProvider),
       ) : FederatedQueryTable
         tbl = allocate
@@ -140,10 +141,10 @@ module Querious
         primary_provider : DbTableProvider,
         sql : String,
         params : Array(DB::Any),
-        schema : Columnar::Schema,
+        schema : Arrow::Schema,
         source_providers : Array(DbTableProvider),
       ) : Nil
-        @mutex = Mutex.new
+        @mutex = Sync::RWLock.new
         @sql = sql
         @params = params
         @dialect = primary_provider.dialect
@@ -161,11 +162,11 @@ module Querious
       end
 
       def last_pushed_sql : String?
-        @mutex.synchronize { @last_pushed_sql }
+        @mutex.read { @last_pushed_sql }
       end
 
       def last_pushed_params : Array(DB::Any)
-        @mutex.synchronize { @last_pushed_params.dup }
+        @mutex.read { @last_pushed_params.dup }
       end
 
       def source_providers : Array(DbTableProvider)
@@ -176,7 +177,13 @@ module Querious
         unless @source_providers.empty?
           return @source_providers[0].database
         end
-        @mutex.synchronize do
+        @mutex.read do
+          raise Querious::Error.new("FederatedQueryTable has been closed") if @closed
+          if db = @db
+            return db
+          end
+        end
+        @mutex.write do
           raise Querious::Error.new("FederatedQueryTable has been closed") if @closed
           if db = @db
             db
@@ -190,7 +197,7 @@ module Querious
       end
 
       def close : Nil
-        @mutex.synchronize do
+        @mutex.write do
           return if @closed
           @closed = true
           if @owns_db
@@ -200,12 +207,12 @@ module Querious
         end
       end
 
-      def schema : Columnar::Schema
-        if existing = @mutex.synchronize { @schema }
+      def schema : Arrow::Schema
+        if existing = @mutex.read { @schema }
           return existing
         end
         inferred = infer_query_schema
-        @mutex.synchronize do
+        @mutex.write do
           @schema ||= inferred
         end
       end
@@ -296,7 +303,7 @@ module Querious
       end
 
       private def record_pushed(sql : String, params : Array(DB::Any)) : Nil
-        @mutex.synchronize do
+        @mutex.write do
           @last_pushed_sql = sql
           @last_pushed_params = params.dup
         end
@@ -379,12 +386,12 @@ module Querious
         end
       end
 
-      private def infer_query_schema : Columnar::Schema
+      private def infer_query_schema : Arrow::Schema
         sub_alias = SqlPushdown.quote_identifier("_q_infer", @dialect)
         limit = @dialect.sqlite? ? 1 : 0
         probe_sql = "SELECT * FROM (#{@sql}) AS #{sub_alias} LIMIT #{limit}"
 
-        fields = [] of Columnar::Field
+        fields = [] of Arrow::Field
         database.query(probe_sql, args: @params) do |rs|
           col_count = rs.column_count
           if col_count == 0
@@ -392,7 +399,7 @@ module Querious
           end
 
           col_names = Array(String).new(col_count) { |i| rs.column_name(i) }
-          col_types = Array(Columnar::DataType).new(col_count, Columnar::DataType.utf8_view)
+          col_types = Array(Arrow::DataType).new(col_count, Arrow::DataType.utf8_view)
 
           if rs.is_a?(::PG::ResultSet)
             col_count.times do |i|
@@ -406,46 +413,46 @@ module Querious
           end
 
           col_count.times do |i|
-            fields << Columnar::Field.new(col_names[i], col_types[i], nullable: true)
+            fields << Arrow::Field.new(col_names[i], col_types[i], nullable: true)
           end
         end
 
-        Columnar::Schema.new(fields)
+        Arrow::Schema.new(fields)
       end
 
-      private def infer_value_type(val) : Columnar::DataType
+      private def infer_value_type(val) : Arrow::DataType
         case val
-        when Bool          then Columnar::DataType.boolean
-        when Int32         then Columnar::DataType.int32
-        when Int64         then Columnar::DataType.int64
-        when Float32       then Columnar::DataType.float32
-        when Float64       then Columnar::DataType.float64
-        when Bytes         then Columnar::DataType.binary_view
-        when Time          then Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
-        when ::PG::Numeric then @numeric_as_float ? Columnar::DataType.float64 : Columnar::DataType.decimal128(38, 10)
-        else                    Columnar::DataType.utf8_view
+        when Bool          then Arrow::DataType.boolean
+        when Int32         then Arrow::DataType.int32
+        when Int64         then Arrow::DataType.int64
+        when Float32       then Arrow::DataType.float32
+        when Float64       then Arrow::DataType.float64
+        when Bytes         then Arrow::DataType.binary_view
+        when Time          then Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
+        when ::PG::Numeric then @numeric_as_float ? Arrow::DataType.float64 : Arrow::DataType.decimal128(38, 10)
+        else                    Arrow::DataType.utf8_view
         end
       end
 
-      private def map_crystal_type(klass) : Columnar::DataType
+      private def map_crystal_type(klass) : Arrow::DataType
         if klass == Bool
-          Columnar::DataType.boolean
+          Arrow::DataType.boolean
         elsif klass == Int16 || klass == Int32
-          Columnar::DataType.int32
+          Arrow::DataType.int32
         elsif klass == Int64
-          Columnar::DataType.int64
+          Arrow::DataType.int64
         elsif klass == Float32
-          Columnar::DataType.float32
+          Arrow::DataType.float32
         elsif klass == Float64
-          Columnar::DataType.float64
+          Arrow::DataType.float64
         elsif klass == Bytes
-          Columnar::DataType.binary_view
+          Arrow::DataType.binary_view
         elsif klass == Time
-          Columnar::DataType.timestamp(Columnar::TimeUnit::Nanosecond)
+          Arrow::DataType.timestamp(Arrow::TimeUnit::Nanosecond)
         elsif klass == ::PG::Numeric
-          @numeric_as_float ? Columnar::DataType.float64 : Columnar::DataType.decimal128(38, 10)
+          @numeric_as_float ? Arrow::DataType.float64 : Arrow::DataType.decimal128(38, 10)
         else
-          Columnar::DataType.utf8_view
+          Arrow::DataType.utf8_view
         end
       end
     end
@@ -602,7 +609,7 @@ module Querious
         getter dialect : SqlDialectKind
         getter primary_provider : DbTableProvider
         getter providers : Array(DbTableProvider)
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
         getter block : SelectBlock
         property? has_federated_op : Bool
 
@@ -611,7 +618,7 @@ module Querious
           @dialect : SqlDialectKind,
           @primary_provider : DbTableProvider,
           @providers : Array(DbTableProvider),
-          @schema : Columnar::Schema,
+          @schema : Arrow::Schema,
           @block : SelectBlock,
           @has_federated_op : Bool = false,
         )

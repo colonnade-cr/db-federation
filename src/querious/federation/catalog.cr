@@ -1,6 +1,7 @@
 require "db"
 require "sqlite3"
 require "pg"
+require "sync"
 require "querious-engine"
 require "./sql_pushdown"
 require "./db_table"
@@ -22,7 +23,7 @@ module Querious
       getter? include_views : Bool
       getter source_id : String
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @db : DB::Database?
       @uri : String?
       @owns_db : Bool
@@ -52,7 +53,13 @@ module Querious
       end
 
       def database : DB::Database
-        @mutex.synchronize do
+        @mutex.read do
+          raise Querious::Error.new("SqliteSchemaProvider has been closed") if @closed
+          if db = @db
+            return db
+          end
+        end
+        @mutex.write do
           raise Querious::Error.new("SqliteSchemaProvider has been closed") if @closed
           if db = @db
             db
@@ -66,7 +73,7 @@ module Querious
       end
 
       def close : Nil
-        @mutex.synchronize do
+        @mutex.write do
           return if @closed
           @closed = true
           if @owns_db
@@ -80,7 +87,7 @@ module Querious
       def refresh : Nil
         names = discover_table_names
         db = database
-        @mutex.synchronize do
+        @mutex.write do
           new_tables = {} of String => SqliteTable
           names.each do |tname|
             remote = @sqlite_schema == "main" ? tname : "#{@sqlite_schema}.#{tname}"
@@ -98,16 +105,16 @@ module Querious
 
       def table_names : Array(String)
         ensure_discovered
-        @mutex.synchronize { @tables.keys.sort! }
+        @mutex.read { @tables.keys.sort! }
       end
 
       def table?(name : String) : TableProvider?
         ensure_discovered
-        @mutex.synchronize { @tables[name]? }
+        @mutex.read { @tables[name]? }
       end
 
       private def ensure_discovered : Nil
-        return if @mutex.synchronize { @discovered }
+        return if @mutex.read { @discovered }
         refresh
       end
 
@@ -143,7 +150,7 @@ module Querious
       getter? numeric_as_float : Bool
       getter source_id : String
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @db : DB::Database?
       @uri : String?
       @owns_db : Bool
@@ -174,7 +181,13 @@ module Querious
       end
 
       def database : DB::Database
-        @mutex.synchronize do
+        @mutex.read do
+          raise Querious::Error.new("PostgresSchemaProvider has been closed") if @closed
+          if db = @db
+            return db
+          end
+        end
+        @mutex.write do
           raise Querious::Error.new("PostgresSchemaProvider has been closed") if @closed
           if db = @db
             db
@@ -188,7 +201,7 @@ module Querious
       end
 
       def close : Nil
-        @mutex.synchronize do
+        @mutex.write do
           return if @closed
           @closed = true
           if @owns_db
@@ -201,7 +214,7 @@ module Querious
       def refresh : Nil
         names = discover_table_names
         db = database
-        @mutex.synchronize do
+        @mutex.write do
           new_tables = {} of String => PostgresTable
           names.each do |tname|
             remote = "#{@pg_schema}.#{tname}"
@@ -220,16 +233,16 @@ module Querious
 
       def table_names : Array(String)
         ensure_discovered
-        @mutex.synchronize { @tables.keys.sort! }
+        @mutex.read { @tables.keys.sort! }
       end
 
       def table?(name : String) : TableProvider?
         ensure_discovered
-        @mutex.synchronize { @tables[name]? }
+        @mutex.read { @tables[name]? }
       end
 
       private def ensure_discovered : Nil
-        return if @mutex.synchronize { @discovered }
+        return if @mutex.read { @discovered }
         refresh
       end
 
@@ -260,7 +273,7 @@ module Querious
       getter dialect : SqlDialectKind
       getter source_id : String
 
-      @mutex = Mutex.new
+      @mutex = Sync::RWLock.new
       @db : DB::Database?
       @uri : String?
       @owns_db : Bool
@@ -356,7 +369,13 @@ module Querious
       end
 
       def database : DB::Database
-        @mutex.synchronize do
+        @mutex.read do
+          raise Querious::Error.new("DatabaseCatalogProvider has been closed") if @closed
+          if db = @db
+            return db
+          end
+        end
+        @mutex.write do
           raise Querious::Error.new("DatabaseCatalogProvider has been closed") if @closed
           if db = @db
             db
@@ -370,7 +389,7 @@ module Querious
       end
 
       def close : Nil
-        @mutex.synchronize do
+        @mutex.write do
           return if @closed
           @closed = true
           if @owns_db
@@ -381,24 +400,24 @@ module Querious
       end
 
       def register_schema(name : String, provider : SchemaProvider) : Nil
-        @mutex.synchronize { @schemas[name] = provider }
+        @mutex.write { @schemas[name] = provider }
       end
 
       def schema_names : Array(String)
         ensure_pg_schemas_discovered if @auto_discover_pg
-        @mutex.synchronize { @schemas.keys.sort! }
+        @mutex.read { @schemas.keys.sort! }
       end
 
       def schema?(name : String) : SchemaProvider?
         ensure_pg_schemas_discovered if @auto_discover_pg
-        @mutex.synchronize { @schemas[name]? }
+        @mutex.read { @schemas[name]? }
       end
 
       def refresh : Nil
         if @dialect.postgres? && @auto_discover_pg
           discover_pg_schemas
         else
-          providers = @mutex.synchronize { @schemas.values.dup }
+          providers = @mutex.read { @schemas.values.dup }
           providers.each do |sp|
             case sp
             when SqliteSchemaProvider   then sp.refresh
@@ -409,7 +428,7 @@ module Querious
       end
 
       private def ensure_pg_schemas_discovered : Nil
-        return if @mutex.synchronize { @pg_discovered }
+        return if @mutex.read { @pg_discovered }
         discover_pg_schemas
       end
 
@@ -431,7 +450,7 @@ module Querious
           end
         end
 
-        @mutex.synchronize do
+        @mutex.write do
           names.each do |sch_name|
             @schemas[sch_name] ||= PostgresSchemaProvider.new(
               db,
