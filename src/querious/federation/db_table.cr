@@ -8,9 +8,20 @@ require "./sql_pushdown"
 module Querious
   module Federation
     # Shared SQL-to-Arrow type mapping helpers for SQLite and PostgreSQL.
+    #
+    # ```
+    # Querious::Federation::TypeMapping.map_sqlite_type("INTEGER")
+    # # => Arrow::DataType.int64
+    #
+    # Querious::Federation::TypeMapping.map_postgres_type("numeric", "numeric", 12, 2)
+    # # => Arrow::DataType.decimal128(12, 2)
+    # ```
     module TypeMapping
       extend self
 
+      # Maps a SQLite column type declaration string (from `PRAGMA table_info`) to an `Arrow::DataType`.
+      #
+      # Empty or unrecognized type declarations default to `Arrow::DataType.utf8_view`.
       def map_sqlite_type(raw_type : String) : Arrow::DataType
         upper = raw_type.strip.upcase
         return Arrow::DataType.utf8_view if upper.empty?
@@ -39,6 +50,12 @@ module Querious
         end
       end
 
+      # Maps a PostgreSQL `information_schema.columns` type description (`data_type`,
+      # `udt_name`, and optional `numeric_precision`/`numeric_scale`) to an `Arrow::DataType`.
+      #
+      # By default `numeric`/`decimal` columns map to `Arrow::DataType.decimal128`
+      # (clamped to precision `1..38`, defaulting to `(38, 10)`). Pass
+      # `numeric_as_float: true` to map them to `Arrow::DataType.float64` instead.
       def map_postgres_type(
         data_type : String,
         udt_name : String,
@@ -81,13 +98,29 @@ module Querious
 
     # Federated relational `TableProvider` backed by any `crystal-db` `DB::Database`
     # (SQLite3 or PostgreSQL) with projection, filter, and limit pushdown.
+    #
+    # ```
+    # provider = Querious::Federation::DbTableProvider.new(
+    #   "sqlite3:///path/to/app.db",
+    #   "users",
+    #   Querious::Federation::SqlDialectKind::Sqlite,
+    # )
+    # schema = provider.schema
+    # provider.close
+    # ```
     class DbTableProvider
       include TableProvider
 
+      # Remote table name (optionally schema-qualified, e.g. `"public.users"`).
       getter remote_table : String
+      # Target SQL dialect used for identifier quoting, type introspection, and pushdown.
       getter dialect : SqlDialectKind
+      # Maximum number of rows buffered per emitted `Arrow::RecordBatch`.
       getter batch_size : Int32
+      # Logical database source identifier shared by tables in the same remote DB instance
+      # to enable same-source join and aggregate federation pushdown.
       getter source_id : String
+      # Whether PostgreSQL `NUMERIC`/`DECIMAL` columns are mapped to `Float64` instead of `Decimal128`.
       getter? numeric_as_float : Bool
 
       @mutex = Sync::RWLock.new
@@ -99,6 +132,11 @@ module Querious
       @last_pushed_sql : String? = nil
       @last_pushed_params : Array(DB::Any) = [] of DB::Any
 
+      # Creates a federated `DbTableProvider` for `remote_table` over an existing
+      # `DB::Database` handle or a connection URI string.
+      #
+      # When a URI string is supplied, the connection is opened lazily on first use
+      # and closed by `#close`. Raises `ArgumentError` if `batch_size < 1`.
       def initialize(
         db_or_uri : DB::Database | String,
         @remote_table : String,
@@ -123,14 +161,18 @@ module Querious
         @schema = schema
       end
 
+      # Returns the SQL query most recently pushed down to this table (or a federated
+      # subplan referencing it), or `nil` if no scan has been planned yet.
       def last_pushed_sql : String?
         @mutex.read { @last_pushed_sql }
       end
 
+      # Returns a copy of the bind parameters for `#last_pushed_sql`.
       def last_pushed_params : Array(DB::Any)
         @mutex.read { @last_pushed_params.dup }
       end
 
+      # Records the most recently pushed down `sql` and `params` for observability and diagnostics.
       def record_pushed_sql(sql : String, params : Array(DB::Any)) : Nil
         @mutex.write do
           @last_pushed_sql = sql
@@ -193,6 +235,8 @@ module Querious
         end
       end
 
+      # Builds a `DbScanExec` physical plan pushing down `projection`, pushable
+      # `filters`, and (when all filters push down cleanly) `fetch` into remote SQL.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -311,6 +355,8 @@ module Querious
     # session.register_table("users", table)
     # ```
     class SqliteTable < DbTableProvider
+      # Creates a federated SQLite `TableProvider` for `remote_table` over an open
+      # `DB::Database` handle or SQLite URI string.
       def initialize(
         db_or_uri : DB::Database | String,
         remote_table : String,
@@ -330,6 +376,8 @@ module Querious
     # session.register_table("orders", table)
     # ```
     class PostgresTable < DbTableProvider
+      # Creates a federated PostgreSQL `TableProvider` for `remote_table` over an open
+      # `DB::Database` handle or PostgreSQL URI string.
       def initialize(
         db_or_uri : DB::Database | String,
         remote_table : String,
@@ -372,6 +420,8 @@ module Querious
       @watermark_sent = false
       @closed = false
 
+      # Creates a lazy `DbResultStream` that invokes `db_proc` on first pull to
+      # execute `sql` with `params` and streams batches matching `schema`.
       def initialize(
         @db_proc : Proc(DB::Database),
         @schema : Arrow::Schema,
@@ -475,15 +525,24 @@ module Querious
     # Physical execution operator that runs a pushed-down SQL query against a
     # federated `DB::Database` and streams rows in off-GC `RecordBatch` chunks.
     class DbScanExec < ExecutionPlan
+      # Backing `DbTableProvider` supplying the database connection and dialect.
       getter provider : DbTableProvider
+      # Output Arrow schema of batches emitted by this scan.
       getter schema : Arrow::Schema
+      # Parameterized SQL query pushed down to the remote database.
       getter pushed_sql : String
+      # Ordered bind parameters corresponding to placeholders in `#pushed_sql`.
       getter pushed_params : Array(DB::Any)
+      # Maximum number of rows materialized per emitted `Arrow::RecordBatch`.
       getter batch_size : Int32
+      # Optional column projection indices applied to the remote table schema.
       getter projection : Array(Int32)?
+      # Logical filter expressions supplied to the scan.
       getter filters : Array(LogicalExpr)
+      # Optional maximum row count enforced by this scan (`nil` for unbounded).
       getter fetch : Int64?
 
+      # Creates a `DbScanExec` for `provider` executing `pushed_sql` with `pushed_params`.
       def initialize(
         @provider : DbTableProvider,
         @schema : Arrow::Schema,
@@ -496,14 +555,19 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Bounded` because remote SQL queries terminate cleanly.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because `DbScanExec` is a leaf execution plan node.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes partition `0` by returning a lazy `DbResultStream` for `#pushed_sql`.
+      #
+      # Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("DbScanExec only has 1 partition, got #{partition}") unless partition == 0
 
@@ -520,6 +584,8 @@ module Querious
         )
       end
 
+      # Formats a human-readable `EXPLAIN` description of this operator including
+      # remote table, dialect, pushed SQL, and optional fetch limit.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = [
           "DbScanExec: table=#{@provider.remote_table.inspect}",
@@ -681,6 +747,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Int64ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(Int64)
         @data_type : Arrow::DataType
@@ -775,6 +842,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Date32ColumnBuilder < ColumnBuilder
         SECS_PER_DAY = 86_400_i64
 
@@ -822,6 +890,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Decimal128ColumnBuilder < ColumnBuilder
         @builder : Arrow::Decimal128ArrayBuilder
 
@@ -866,6 +935,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Int32ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(Int32)
 
@@ -903,6 +973,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Int16ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(Int16)
 
@@ -936,6 +1007,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Int8ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(Int8)
 
@@ -969,6 +1041,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class UInt64ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(UInt64)
 
@@ -1000,6 +1073,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class UInt32ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(UInt32)
 
@@ -1031,6 +1105,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class UInt16ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(UInt16)
 
@@ -1062,6 +1137,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class UInt8ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(UInt8)
 
@@ -1093,6 +1169,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Float64ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(Float64)
 
@@ -1126,6 +1203,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Float32ColumnBuilder < ColumnBuilder
         @builder : Arrow::PrimitiveArrayBuilder(Float32)
 
@@ -1159,6 +1237,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       # Off-GC bit-packed boolean column builder (zero GC Array(Bool?) overhead).
       class BooleanColumnBuilder < ColumnBuilder
         @builder : Arrow::BooleanArrayBuilder
@@ -1198,6 +1277,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class Utf8ColumnBuilder < ColumnBuilder
         @builder : Arrow::Utf8ViewArrayBuilder
 
@@ -1227,6 +1307,7 @@ module Querious
         end
       end
 
+      # :nodoc:
       class BinaryViewColumnBuilder < ColumnBuilder
         @builder : Arrow::BinaryViewArrayBuilder
 

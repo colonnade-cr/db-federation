@@ -41,6 +41,12 @@ module Querious
 
     # Optimizes a `LogicalPlan` (or `LogicalPlanBuilder`) with standard logical
     # optimization plus federated subplan pushdown.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_sqlite("items", db, "items")
+    # plan = session.optimize_federated(session.sql("SELECT COUNT(*) FROM items"))
+    # ```
     def optimize_federated(plan : LogicalPlan | LogicalPlanBuilder) : LogicalPlan
       logical = plan.is_a?(LogicalPlanBuilder) ? plan.build : plan
       optimized = optimize(logical)
@@ -48,6 +54,17 @@ module Querious
     end
 
     # Registers a federated SQLite table with projection, filter, limit, and subplan pushdown.
+    #
+    # Automatically enables `Federation::FederationOptimizerRule` on this session.
+    # Pass a shared `source_id` (or reuse the same `DB::Database` handle) across tables
+    # in the same SQLite database to allow same-source join pushdown.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_sqlite("users", "sqlite3:///path/to/app.db", "users")
+    # batches = session.collect(session.sql("SELECT id, name FROM users WHERE id > 10 LIMIT 5"))
+    # batches.each(&.release)
+    # ```
     def register_sqlite(
       name : String,
       db_or_uri : DB::Database | String,
@@ -63,6 +80,17 @@ module Querious
     end
 
     # Registers a federated PostgreSQL table with projection, filter, limit, and subplan pushdown.
+    #
+    # Automatically enables `Federation::FederationOptimizerRule` on this session.
+    # Set `numeric_as_float: true` to map PostgreSQL `NUMERIC`/`DECIMAL` columns to
+    # Arrow `Float64` instead of `Decimal128`.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_postgres("orders", "postgres://user:pass@localhost/app", "public.orders")
+    # batches = session.collect(session.sql("SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id"))
+    # batches.each(&.release)
+    # ```
     def register_postgres(
       name : String,
       db_or_uri : DB::Database | String,
@@ -86,6 +114,19 @@ module Querious
     end
 
     # Registers a custom SQLite SQL query as a federated `TableProvider`.
+    #
+    # Outer projections, filters, and limits applied against `name` are wrapped
+    # around the custom SQL query and pushed down to SQLite.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_sqlite_query(
+    #   "active_users",
+    #   db,
+    #   "SELECT id, name FROM users WHERE active = ?",
+    #   params: [1_i64] of DB::Any,
+    # )
+    # ```
     def register_sqlite_query(
       name : String,
       db_or_uri : DB::Database | String,
@@ -110,6 +151,19 @@ module Querious
     end
 
     # Registers a custom PostgreSQL SQL query as a federated `TableProvider`.
+    #
+    # Outer projections, filters, and limits applied against `name` are wrapped
+    # around the custom SQL query with renumbered `$1, $2, ...` bind parameters.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_postgres_query(
+    #   "recent_orders",
+    #   "postgres://user:pass@localhost/app",
+    #   "SELECT id, total FROM public.orders WHERE status = $1",
+    #   params: ["paid"] of DB::Any,
+    # )
+    # ```
     def register_postgres_query(
       name : String,
       db_or_uri : DB::Database | String,
@@ -136,6 +190,13 @@ module Querious
     end
 
     # Auto-discovers and registers all tables in a SQLite database under `schema_name`.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_sqlite_schema("app", "sqlite3:///path/to/app.db")
+    # batches = session.collect(session.sql("SELECT * FROM app.users LIMIT 10"))
+    # batches.each(&.release)
+    # ```
     def register_sqlite_schema(
       schema_name : String,
       db_or_uri : DB::Database | String,
@@ -155,6 +216,13 @@ module Querious
     end
 
     # Registers a SQLite database as a named federated catalog with auto-discovered tables.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_sqlite_catalog("app_db", "sqlite3:///path/to/app.db")
+    # batches = session.collect(session.sql("SELECT * FROM app_db.public.users LIMIT 10"))
+    # batches.each(&.release)
+    # ```
     def register_sqlite_catalog(
       catalog_name : String,
       db_or_uri : DB::Database | String,
@@ -176,6 +244,11 @@ module Querious
     end
 
     # Auto-discovers and registers all tables in a PostgreSQL schema under `schema_name`.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_postgres_schema("pg_app", "postgres://user:pass@localhost/app", pg_schema: "public")
+    # ```
     def register_postgres_schema(
       schema_name : String,
       db_or_uri : DB::Database | String,
@@ -197,6 +270,14 @@ module Querious
     end
 
     # Registers a PostgreSQL database as a named federated catalog with auto-discovered schemas/tables.
+    #
+    # When `schemas` is `nil`, all non-system schemas in `information_schema.schemata`
+    # are discovered lazily on first access.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_postgres_catalog("warehouse", "postgres://user:pass@localhost/warehouse")
+    # ```
     def register_postgres_catalog(
       catalog_name : String,
       db_or_uri : DB::Database | String,

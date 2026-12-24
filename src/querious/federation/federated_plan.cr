@@ -11,15 +11,23 @@ module Querious
     # Physical execution operator for a whole pushed-down federated SQL subplan
     # (aggregates, same-source joins, sorts, limits/offsets, distinct, or custom SQL).
     class FederatedPlanExec < ExecutionPlan
+      # Output Arrow schema of batches produced by `#pushed_sql`.
       getter schema : Arrow::Schema
+      # Target SQL dialect of `#pushed_sql`.
       getter dialect : SqlDialectKind
+      # Complete pushed-down parameterized SQL query executed on the remote database.
       getter pushed_sql : String
+      # Ordered bind parameters corresponding to placeholders in `#pushed_sql`.
       getter pushed_params : Array(DB::Any)
+      # Maximum number of rows buffered per emitted `Arrow::RecordBatch`.
       getter batch_size : Int32
+      # Optional maximum row count enforced on the stream (`nil` for unbounded).
       getter fetch : Int64?
 
       @db_proc : Proc(DB::Database)
 
+      # Creates a `FederatedPlanExec` executing `pushed_sql` with `pushed_params`
+      # against the `DB::Database` returned by `db_proc`.
       def initialize(
         @db_proc : Proc(DB::Database),
         @schema : Arrow::Schema,
@@ -31,14 +39,19 @@ module Querious
       )
       end
 
+      # Returns `Boundedness::Bounded` because federated SQL queries terminate cleanly.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because `FederatedPlanExec` is a leaf execution plan node.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes partition `0` by returning a lazy `DbResultStream` for `#pushed_sql`.
+      #
+      # Raises `ArgumentError` if `partition != 0`.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         raise ArgumentError.new("FederatedPlanExec only has 1 partition, got #{partition}") unless partition == 0
 
@@ -54,6 +67,8 @@ module Querious
         )
       end
 
+      # Formats a human-readable `EXPLAIN` description showing dialect, pushed SQL,
+      # and optional fetch limit.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = [
           "FederatedPlanExec: dialect=#{@dialect}",
@@ -73,14 +88,31 @@ module Querious
     #    joins, sorts, offsets, distinct) produced by `FederationOptimizerRule`.
     # 2. User-registered custom SQL query tables (`Session#register_sqlite_query`,
     #    `Session#register_postgres_query`).
+    #
+    # ```
+    # tbl = Querious::Federation::FederatedQueryTable.new(
+    #   "sqlite3:///path/to/app.db",
+    #   "SELECT id, total FROM orders WHERE status = ?",
+    #   Querious::Federation::SqlDialectKind::Sqlite,
+    #   params: ["paid"] of DB::Any,
+    # )
+    # session = Querious::Session.new
+    # session.register_table("paid_orders", tbl)
+    # ```
     class FederatedQueryTable
       include TableProvider
 
+      # Base parameterized SQL query backing this table provider.
       getter sql : String
+      # Ordered bind parameters for `#sql`.
       getter params : Array(DB::Any)
+      # Target SQL dialect used for schema probing and outer filter wrapping.
       getter dialect : SqlDialectKind
+      # Maximum number of rows buffered per emitted `Arrow::RecordBatch`.
       getter batch_size : Int32
+      # Logical database source identifier for this query's remote database.
       getter source_id : String
+      # Whether PostgreSQL `NUMERIC`/`DECIMAL` values map to `Float64` instead of `Decimal128`.
       getter? numeric_as_float : Bool
 
       @mutex = Sync::RWLock.new
@@ -161,18 +193,23 @@ module Querious
         @last_pushed_params = params.dup
       end
 
+      # Returns the SQL query most recently produced by `#scan` (or the rewritten subplan SQL).
       def last_pushed_sql : String?
         @mutex.read { @last_pushed_sql }
       end
 
+      # Returns a copy of the bind parameters corresponding to `#last_pushed_sql`.
       def last_pushed_params : Array(DB::Any)
         @mutex.read { @last_pushed_params.dup }
       end
 
+      # Returns the underlying `DbTableProvider`s folded into this subplan (empty for standalone custom queries).
       def source_providers : Array(DbTableProvider)
         @source_providers
       end
 
+      # Returns the active `DB::Database`, delegating to the first source provider
+      # for rewritten subplans or lazily opening the URI for standalone queries.
       def database : DB::Database
         unless @source_providers.empty?
           return @source_providers[0].database
@@ -196,6 +233,8 @@ module Querious
         end
       end
 
+      # Closes the underlying `DB::Database` if it was opened from a URI by this provider.
+      # Safe to call multiple times; does not close caller-owned handles or source providers.
       def close : Nil
         @mutex.write do
           return if @closed
@@ -227,6 +266,8 @@ module Querious
         end
       end
 
+      # Builds a `FederatedPlanExec` for this query, wrapping `#sql` in a derived
+      # table when outer `projection`, `filters`, or `fetch` must be pushed down.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -472,7 +513,13 @@ module Querious
     # - Computed projections (`CAST`, `CASE`, arithmetic, pushable scalar UDFs)
     # - Automatic graceful fallback to Querious whenever any operator, expression,
     #   or cross-source join cannot be safely pushed down.
+    #
+    # ```
+    # rewriter = Querious::Federation::FederationRewriter.new
+    # federated_plan = rewriter.rewrite(logical_plan)
+    # ```
     class FederationRewriter
+      # Aggregate functions that can be pushed down directly into remote SQL `SELECT` clauses.
       SUPPORTED_AGG_FUNCS = {
         AggregateFunc::CountAll,
         AggregateFunc::Count,
@@ -639,6 +686,8 @@ module Querious
 
       @alias_counter = 0
 
+      # Rewrites `plan`, collapsing every maximal same-source pushable subtree
+      # into a single `Plan::TableScan` backed by `FederatedQueryTable`.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         @alias_counter = 0
         cand, rewritten = try_federate(plan)
@@ -1269,10 +1318,12 @@ module Querious
     class FederationOptimizerRule
       include OptimizerRule
 
+      # Returns the optimizer rule name (`"FederationOptimizerRule"`).
       def name : String
         "FederationOptimizerRule"
       end
 
+      # Rewrites `plan` using `FederationRewriter` to push eligible subplans down to remote SQL.
       def rewrite(plan : LogicalPlan) : LogicalPlan
         FederationRewriter.new.rewrite(plan)
       end

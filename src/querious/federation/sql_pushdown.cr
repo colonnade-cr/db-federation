@@ -5,9 +5,13 @@ module Querious
   module Federation
     # Target SQL dialect for federated query generation and parameter placeholders.
     enum SqlDialectKind : UInt8
+      # SQLite dialect (`"..."` identifiers, `?` bind parameters).
       Sqlite
+      # PostgreSQL dialect (`"..."` identifiers, `$1, $2, ...` bind parameters).
       Postgres
+      # MySQL dialect (`` `...` `` identifiers, `?` bind parameters).
       MySql
+      # ClickHouse dialect (`` `...` `` identifiers, `?` bind parameters).
       ClickHouse
     end
 
@@ -17,22 +21,49 @@ module Querious
     # When rendered via `#render(dialect)`, parameter placeholders (`?` or `$1, $2, ...`)
     # are assigned sequentially in exact left-to-right SQL order across arbitrarily
     # composed queries, joins, subqueries, and clauses.
+    #
+    # ```
+    # frag = Querious::Federation::SqlFragment.raw("SELECT * FROM \"users\" WHERE \"age\" >= ") +
+    #        Querious::Federation::SqlFragment.param(21_i64) +
+    #        " AND \"status\" = " +
+    #        Querious::Federation::SqlFragment.param("active")
+    # sql, params = frag.render(Querious::Federation::SqlDialectKind::Postgres)
+    # # sql => "SELECT * FROM \"users\" WHERE \"age\" >= $1 AND \"status\" = $2"
+    # # params => [21_i64, "active"]
+    # ```
     struct SqlFragment
+      # Static SQL text segments interleaved around bind parameter slots (`chunks.size == params.size + 1`).
       getter chunks : Array(String)
+      # Ordered bind parameter values corresponding to each boundary between adjacent `#chunks`.
       getter params : Array(DB::Any)
 
+      # Creates a `SqlFragment` from pre-split SQL `chunks` and bound `params`.
+      #
+      # Raises `ArgumentError` unless `chunks.size == params.size + 1`.
       def initialize(@chunks : Array(String), @params : Array(DB::Any))
         raise ArgumentError.new("Invalid SqlFragment invariant") unless @chunks.size == @params.size + 1
       end
 
+      # Creates a fragment containing only static SQL text and no bind parameters.
       def self.raw(sql : String) : SqlFragment
         new([sql], [] of DB::Any)
       end
 
+      # Creates a fragment representing a single bind parameter slot with value `value`.
       def self.param(value : DB::Any) : SqlFragment
         new(["", ""], [value] of DB::Any)
       end
 
+      # Joins `parts` with `separator` between adjacent fragments, preserving all
+      # bind parameters in left-to-right order.
+      #
+      # ```
+      # a = Querious::Federation::SqlFragment.raw("\"x\" = ") + Querious::Federation::SqlFragment.param(1_i64)
+      # b = Querious::Federation::SqlFragment.raw("\"y\" = ") + Querious::Federation::SqlFragment.param(2_i64)
+      # combined = Querious::Federation::SqlFragment.join([a, b], " AND ")
+      # sql, _ = combined.render(Querious::Federation::SqlDialectKind::Postgres)
+      # # sql => "\"x\" = $1 AND \"y\" = $2"
+      # ```
       def self.join(parts : Array(SqlFragment), separator : String) : SqlFragment
         return raw("") if parts.empty?
         return parts[0] if parts.size == 1
@@ -58,6 +89,7 @@ module Querious
         new(out_chunks, out_params)
       end
 
+      # Concatenates this fragment with `other`, preserving parameter order across both fragments.
       def +(other : SqlFragment) : SqlFragment
         out_chunks = Array(String).new(@chunks.size + other.chunks.size - 1)
         (0...(@chunks.size - 1)).each { |i| out_chunks << @chunks[i] }
@@ -70,6 +102,7 @@ module Querious
         SqlFragment.new(out_chunks, out_params)
       end
 
+      # Appends raw SQL text `raw_sql` directly to the trailing chunk of this fragment.
       def +(raw_sql : String) : SqlFragment
         return self if raw_sql.empty?
         out_chunks = @chunks.dup
@@ -77,6 +110,7 @@ module Querious
         SqlFragment.new(out_chunks, @params.dup)
       end
 
+      # Wraps this fragment with `prefix` before the first chunk and `suffix` after the last chunk.
       def wrap(prefix : String, suffix : String) : SqlFragment
         out_chunks = @chunks.dup
         out_chunks[0] = prefix + out_chunks[0]
@@ -84,6 +118,8 @@ module Querious
         SqlFragment.new(out_chunks, @params.dup)
       end
 
+      # Renders this fragment into a `{sql, params}` tuple using dialect-appropriate
+      # parameter placeholders (`$1, $2, ...` for PostgreSQL; `?` for other dialects).
       def render(dialect : SqlDialectKind) : {String, Array(DB::Any)}
         out_params = Array(DB::Any).new(@params.size)
         sql = String.build do |io|
@@ -113,6 +149,7 @@ module Querious
     module SqlPushdown
       extend self
 
+      # Number of seconds per day (`86_400`) used when converting Arrow `Date32` day offsets.
       SECS_PER_DAY = 86_400_i64
 
       # Standard SQL scalar UDF names that can be safely pushed down to remote DBs.

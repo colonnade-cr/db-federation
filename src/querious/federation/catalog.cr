@@ -15,12 +15,22 @@ module Querious
     # All tables share a single `DB::Database` connection and `source_id`, enabling
     # automatic same-source `JOIN`, `GROUP BY`, `ORDER BY`, `DISTINCT`, and `LIMIT`/`OFFSET`
     # federation pushdown across any discovered tables!
+    #
+    # ```
+    # provider = Querious::Federation::SqliteSchemaProvider.new("sqlite3:///path/to/app.db")
+    # session = Querious::Session.new
+    # session.register_schema("app", provider)
+    # ```
     class SqliteSchemaProvider
       include SchemaProvider
 
+      # SQLite attached schema name to introspect (defaults to `"main"`).
       getter sqlite_schema : String
+      # Maximum number of rows buffered per emitted `Arrow::RecordBatch` for discovered tables.
       getter batch_size : Int32
+      # Whether SQLite views are included alongside base tables during discovery.
       getter? include_views : Bool
+      # Shared logical database source identifier assigned to all discovered `SqliteTable`s.
       getter source_id : String
 
       @mutex = Sync::RWLock.new
@@ -31,6 +41,9 @@ module Querious
       @tables = {} of String => SqliteTable
       @discovered = false
 
+      # Creates a `SqliteSchemaProvider` backed by an open `DB::Database` handle or SQLite URI string.
+      #
+      # Raises `ArgumentError` if `batch_size < 1`.
       def initialize(
         db_or_uri : DB::Database | String,
         @sqlite_schema : String = "main",
@@ -52,6 +65,9 @@ module Querious
         end
       end
 
+      # Returns the active `DB::Database`, lazily opening the URI connection if needed.
+      #
+      # Raises `Querious::Error` if this provider has already been closed.
       def database : DB::Database
         @mutex.read do
           raise Querious::Error.new("SqliteSchemaProvider has been closed") if @closed
@@ -72,6 +88,8 @@ module Querious
         end
       end
 
+      # Closes the underlying `DB::Database` if it was opened from a URI by this provider.
+      # Safe to call multiple times; does not close caller-owned `DB::Database` handles.
       def close : Nil
         @mutex.write do
           return if @closed
@@ -141,13 +159,27 @@ module Querious
     #
     # All tables share a single `DB::Database` handle and `source_id`, enabling
     # same-source join and aggregate pushdown across all tables in the remote database.
+    #
+    # ```
+    # provider = Querious::Federation::PostgresSchemaProvider.new(
+    #   "postgres://user:pass@localhost/app",
+    #   pg_schema: "public",
+    # )
+    # session = Querious::Session.new
+    # session.register_schema("pg_app", provider)
+    # ```
     class PostgresSchemaProvider
       include SchemaProvider
 
+      # Remote PostgreSQL schema name to introspect (defaults to `"public"`).
       getter pg_schema : String
+      # Maximum number of rows buffered per emitted `Arrow::RecordBatch` for discovered tables.
       getter batch_size : Int32
+      # Whether PostgreSQL views are included alongside base tables during discovery.
       getter? include_views : Bool
+      # Whether PostgreSQL `NUMERIC`/`DECIMAL` columns map to `Float64` instead of `Decimal128`.
       getter? numeric_as_float : Bool
+      # Shared logical database source identifier assigned to all discovered `PostgresTable`s.
       getter source_id : String
 
       @mutex = Sync::RWLock.new
@@ -158,6 +190,9 @@ module Querious
       @tables = {} of String => PostgresTable
       @discovered = false
 
+      # Creates a `PostgresSchemaProvider` backed by an open `DB::Database` handle or PostgreSQL URI string.
+      #
+      # Raises `ArgumentError` if `batch_size < 1`.
       def initialize(
         db_or_uri : DB::Database | String,
         @pg_schema : String = "public",
@@ -180,6 +215,9 @@ module Querious
         end
       end
 
+      # Returns the active `DB::Database`, lazily opening the URI connection if needed.
+      #
+      # Raises `Querious::Error` if this provider has already been closed.
       def database : DB::Database
         @mutex.read do
           raise Querious::Error.new("PostgresSchemaProvider has been closed") if @closed
@@ -200,6 +238,8 @@ module Querious
         end
       end
 
+      # Closes the underlying `DB::Database` if it was opened from a URI by this provider.
+      # Safe to call multiple times; does not close caller-owned `DB::Database` handles.
       def close : Nil
         @mutex.write do
           return if @closed
@@ -211,6 +251,7 @@ module Querious
         end
       end
 
+      # Re-queries `information_schema.tables` to pick up newly created or dropped tables.
       def refresh : Nil
         names = discover_table_names
         db = database
@@ -277,7 +318,9 @@ module Querious
     class DatabaseCatalogProvider
       include CatalogProvider
 
+      # SQL dialect of the remote database backing this catalog.
       getter dialect : SqlDialectKind
+      # Shared logical database source identifier propagated to every schema and table in this catalog.
       getter source_id : String
 
       @mutex = Sync::RWLock.new
@@ -292,6 +335,12 @@ module Querious
       @numeric_as_float : Bool
       @pg_discovered = false
 
+      # Builds a SQLite-backed `DatabaseCatalogProvider` exposing `sqlite_schema`
+      # under `default_schema` (and also under `sqlite_schema` when the two differ).
+      #
+      # ```
+      # catalog = Querious::Federation::DatabaseCatalogProvider.sqlite("sqlite3:///path/to/app.db")
+      # ```
       def self.sqlite(
         db_or_uri : DB::Database | String,
         default_schema : String = "public",
@@ -320,6 +369,18 @@ module Querious
         cat
       end
 
+      # Builds a PostgreSQL-backed `DatabaseCatalogProvider`.
+      #
+      # When `schemas` is provided, only those PostgreSQL schemas are registered.
+      # When `schemas` is `nil`, all non-system schemas are auto-discovered lazily
+      # from `information_schema.schemata`.
+      #
+      # ```
+      # catalog = Querious::Federation::DatabaseCatalogProvider.postgres(
+      #   "postgres://user:pass@localhost/warehouse",
+      #   schemas: ["public", "analytics"],
+      # )
+      # ```
       def self.postgres(
         db_or_uri : DB::Database | String,
         schemas : Array(String)? = nil,
@@ -353,6 +414,8 @@ module Querious
         cat
       end
 
+      # Creates a `DatabaseCatalogProvider` for `dialect` backed by an open
+      # `DB::Database` handle or connection URI string.
       def initialize(
         db_or_uri : DB::Database | String,
         @dialect : SqlDialectKind,
@@ -375,6 +438,9 @@ module Querious
         end
       end
 
+      # Returns the active `DB::Database`, lazily opening the URI connection if needed.
+      #
+      # Raises `Querious::Error` if this catalog provider has already been closed.
       def database : DB::Database
         @mutex.read do
           raise Querious::Error.new("DatabaseCatalogProvider has been closed") if @closed
@@ -395,6 +461,8 @@ module Querious
         end
       end
 
+      # Closes the underlying `DB::Database` if it was opened from a URI by this catalog.
+      # Safe to call multiple times; does not close caller-owned `DB::Database` handles.
       def close : Nil
         @mutex.write do
           return if @closed
@@ -420,6 +488,8 @@ module Querious
         @mutex.read { @schemas[name]? }
       end
 
+      # Refreshes discovered schemas (for auto-discovering PostgreSQL catalogs) or
+      # refreshes the table list of every registered schema provider.
       def refresh : Nil
         if @dialect.postgres? && @auto_discover_pg
           discover_pg_schemas
