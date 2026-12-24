@@ -8,6 +8,27 @@ require "./querious/federation/federated_plan"
 require "./querious/federation/catalog"
 
 module Querious
+  # Federated SQLite and PostgreSQL `TableProvider`s, auto-discovered
+  # `SchemaProvider` / `CatalogProvider` implementations, and whole-subplan
+  # SQL pushdown (`FederationOptimizerRule`, `FederationRewriter`, `SqlPushdown`)
+  # for Querious.
+  #
+  # ```
+  # require "querious-db-federation"
+  #
+  # DB.open("sqlite3://%3Amemory%3A") do |db|
+  #   db.exec("CREATE TABLE items (id INTEGER, price REAL)")
+  #   db.exec("INSERT INTO items VALUES (1, 10.0), (2, 25.5)")
+  #
+  #   session = Querious::Session.new
+  #   session.register_sqlite("items", db, "items")
+  #   batches = session.collect(session.sql("SELECT SUM(price) AS total FROM items"))
+  #   batches.each(&.release)
+  # end
+  # ```
+  module Federation
+  end
+
   class Session
     # Ensures `Federation::FederationOptimizerRule` is registered on this session's
     # `LogicalOptimizer` so aggregates, same-source joins, sorts, distinct, and

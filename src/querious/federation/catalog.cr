@@ -267,6 +267,13 @@ module Querious
 
     # Federated `CatalogProvider` exposing remote SQLite or PostgreSQL schemas
     # and auto-discovered tables under a named Querious catalog (e.g. `SELECT * FROM sqlite_db.public.users`).
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_sqlite_catalog("app_db", "sqlite3:///path/to/app.db")
+    # batches = session.collect(session.sql("SELECT * FROM app_db.public.users LIMIT 10"))
+    # batches.each(&.release)
+    # ```
     class DatabaseCatalogProvider
       include CatalogProvider
 

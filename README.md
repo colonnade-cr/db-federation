@@ -2,11 +2,13 @@
 
 Federated SQLite and PostgreSQL `TableProvider`s, auto-discovered schema/catalog providers, and whole-subplan SQL pushdown optimizer rules for Querious—the Crystal counterpart to Rust's `datafusion-table-providers` / `datafusion-federation`.
 
+Built on [`querious-cr/engine`](https://github.com/querious-cr/engine), [`crystal-lang/crystal-db`](https://github.com/crystal-lang/crystal-db), [`crystal-lang/crystal-sqlite3`](https://github.com/crystal-lang/crystal-sqlite3), and [`will/crystal-pg`](https://github.com/will/crystal-pg).
+
 ## Features
 
 - **SQLite & PostgreSQL table providers (`SqliteTable`, `PostgresTable`, `FederatedQueryTable`):** Query remote SQLite and PostgreSQL tables or custom parameterized SQL queries (`Session#register_sqlite`, `register_postgres`, `register_sqlite_query`, `register_postgres_query`) alongside Parquet, Vortex, or streaming tables.
-- **Whole-subplan SQL pushdown (`FederationOptimizerRule`, `FederationRewriter`, `SqlPushdown`):** Automatically translates projections, filters (`?` for SQLite, `$1..$n` for PostgreSQL), aggregates, same-source joins, sorts, `DISTINCT`, and `LIMIT`/`OFFSET` into a single remote SQL query per database.
-- **Auto-discovered catalogs & schemas:** `Session#register_sqlite_schema`, `register_sqlite_catalog`, `register_postgres_schema`, and `register_postgres_catalog` introspect remote tables and views automatically via `SqliteSchemaProvider`, `PostgresSchemaProvider`, and `DatabaseCatalogProvider`.
+- **Whole-subplan SQL pushdown (`FederationOptimizerRule`, `FederationRewriter`, `SqlPushdown`):** Automatically translates projections, filters (`?` for SQLite, `$1..$n` for PostgreSQL), aggregates (`GROUP BY`, `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, `HAVING`), same-source joins, sorts, `DISTINCT`, and `LIMIT`/`OFFSET` into a single remote SQL query per database.
+- **Auto-discovered catalogs & schemas (`SqliteSchemaProvider`, `PostgresSchemaProvider`, `DatabaseCatalogProvider`):** `Session#register_sqlite_schema`, `register_sqlite_catalog`, `register_postgres_schema`, and `register_postgres_catalog` introspect remote tables and views automatically while sharing a `source_id` for same-database join pushdown.
 - **Cross-source federation:** Join live PostgreSQL/SQLite tables with local files, S3 data lakes, or streaming connectors inside a single Querious SQL query.
 
 ## Installation
@@ -27,19 +29,18 @@ dependencies:
 ```crystal
 require "querious-db-federation"
 
-session = Querious::Session.new
-session.register_sqlite("users", "sqlite3:///path/to/app.db", "users")
-session.register_postgres("billing", "postgres://user:pass@localhost/billing", "invoices")
+DB.open("sqlite3://%3Amemory%3A") do |db|
+  db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, spend REAL)")
+  db.exec("INSERT INTO users VALUES (1, 'alice', 42.5), (2, 'bob', 15.0)")
 
-plan = session.sql(<<-SQL)
-  SELECT u.id, SUM(b.total) AS spend
-  FROM users u
-  JOIN billing b ON u.id = b.user_id
-  GROUP BY u.id
-SQL
+  session = Querious::Session.new
+  session.register_sqlite("users", db, "users")
 
-batches = session.collect(plan)
-batches.each(&.release)
+  plan = session.sql("SELECT name, SUM(spend) AS total FROM users GROUP BY name ORDER BY total DESC")
+  batches = session.collect(plan)
+  puts "Returned #{batches.sum(&.row_count)} federated row(s)"
+  batches.each(&.release)
+end
 ```
 
 ## Testing & Benchmarking
@@ -49,3 +50,7 @@ crystal spec
 crystal spec -Dexecution_context
 crystal run --release -Dexecution_context bench/benchmark.cr
 ```
+
+## License
+
+MIT

@@ -1258,6 +1258,14 @@ module Querious
     # `LogicalOptimizer` rule that pushes federated subplans (aggregates,
     # same-source joins, sorts, limits/offsets, distinct) down into a single
     # remote SQL query per database source.
+    #
+    # Automatically enabled when using `Session#register_sqlite`,
+    # `Session#register_postgres`, or `Session#enable_federation_pushdown`.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.enable_federation_pushdown
+    # ```
     class FederationOptimizerRule
       include OptimizerRule
 

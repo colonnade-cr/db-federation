@@ -102,6 +102,14 @@ module Querious
     # Translates Querious `LogicalExpr` predicates and expressions into
     # parameterized SQL across SQLite, PostgreSQL, MySQL, and ClickHouse dialects,
     # and builds complete federated `SELECT` queries.
+    #
+    # ```
+    # sql, params, fully_pushed = Querious::Federation::SqlPushdown.build_select(
+    #   "public.users",
+    #   ["id", "name"],
+    #   dialect: Querious::Federation::SqlDialectKind::Postgres,
+    # )
+    # ```
     module SqlPushdown
       extend self
 

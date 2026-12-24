@@ -304,6 +304,12 @@ module Querious
     end
 
     # Convenience federated SQLite `TableProvider`.
+    #
+    # ```
+    # table = Querious::Federation::SqliteTable.new("sqlite3:///path/to/app.db", "users")
+    # session = Querious::Session.new
+    # session.register_table("users", table)
+    # ```
     class SqliteTable < DbTableProvider
       def initialize(
         db_or_uri : DB::Database | String,
@@ -317,6 +323,12 @@ module Querious
     end
 
     # Convenience federated PostgreSQL `TableProvider`.
+    #
+    # ```
+    # table = Querious::Federation::PostgresTable.new("postgres://user:pass@localhost/app", "public.orders")
+    # session = Querious::Session.new
+    # session.register_table("orders", table)
+    # ```
     class PostgresTable < DbTableProvider
       def initialize(
         db_or_uri : DB::Database | String,
@@ -590,9 +602,7 @@ module Querious
         end
       end
 
-      # Ownership-safe per-column builder used while streaming `DB::ResultSet` rows.
-      # Guarantees idempotent `#release` on error or cancellation so zero off-GC
-      # memory leaks occur.
+      # :nodoc:
       abstract class ColumnBuilder
         @finished = false
         @released = false
