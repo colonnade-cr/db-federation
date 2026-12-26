@@ -521,6 +521,32 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
     end
   end
 
+  it "applies ON conditions that compare the two tables instead of dropping them" do
+    with_checked_pool do |pool|
+      db = setup_sqlite_fed_db
+      begin
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session.register_sqlite("users", db, "users")
+        session.register_sqlite("orders", db, "orders")
+
+        {
+          "users.id = orders.user_id AND orders.order_id > users.id + 100",
+          "users.id = orders.user_id AND orders.order_id < users.id",
+        }.each do |on|
+          expected = db.scalar("SELECT COUNT(orders.order_id) FROM users LEFT JOIN orders ON #{on}").as(Int64)
+          batches = session.collect(session.sql("SELECT COUNT(orders.order_id) AS cnt FROM users LEFT JOIN orders ON #{on}"))
+          begin
+            batches.first["cnt"].as(Arrow::Int64Array)[0].should eq(expected)
+          ensure
+            batches.each(&.release)
+          end
+        end
+      ensure
+        db.close
+      end
+    end
+  end
+
   it "falls back gracefully on cross-source joins, unsupported aggregates, and window functions" do
     with_checked_pool do |pool|
       db1 = setup_sqlite_fed_db

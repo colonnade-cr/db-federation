@@ -950,8 +950,8 @@ module Querious
                    else              nil
                    end
 
-        # Require same remote DB source_id, supported join type, and non-interval join
-        unless left_cand && right_cand && join_sql && plan.interval.nil? && left_cand.source_id == right_cand.source_id
+        # Require same remote DB source_id, supported join type, and only equality predicates
+        unless left_cand && right_cand && join_sql && plan.interval.nil? && plan.filter.nil? && left_cand.source_id == right_cand.source_id
           mat_left = (left_cand && left_cand.has_federated_op?) ? left_cand.materialize : left_plan
           mat_right = (right_cand && right_cand.has_federated_op?) ? right_cand.materialize : right_plan
           return {nil, rebuild_binary_child(plan, mat_left, mat_right)}
