@@ -2,12 +2,12 @@ require "db"
 require "sqlite3"
 require "pg"
 require "sync"
-require "querious-engine"
+require "colonnade-engine"
 require "./sql_pushdown"
 require "./db_table"
 require "./federated_plan"
 
-module Querious
+module Colonnade
   module Federation
     # Auto-discovering `SchemaProvider` backed by a SQLite database.
     #
@@ -17,8 +17,8 @@ module Querious
     # federation pushdown across any discovered tables!
     #
     # ```
-    # provider = Querious::Federation::SqliteSchemaProvider.new("sqlite3:///path/to/app.db")
-    # session = Querious::Session.new
+    # provider = Colonnade::Federation::SqliteSchemaProvider.new("sqlite3:///path/to/app.db")
+    # session = Colonnade::Session.new
     # session.register_schema("app", provider)
     # ```
     class SqliteSchemaProvider
@@ -67,20 +67,20 @@ module Querious
 
       # Returns the active `DB::Database`, lazily opening the URI connection if needed.
       #
-      # Raises `Querious::Error` if this provider has already been closed.
+      # Raises `Colonnade::Error` if this provider has already been closed.
       def database : DB::Database
         @mutex.read do
-          raise Querious::Error.new("SqliteSchemaProvider has been closed") if @closed
+          raise Colonnade::Error.new("SqliteSchemaProvider has been closed") if @closed
           if db = @db
             return db
           end
         end
         @mutex.write do
-          raise Querious::Error.new("SqliteSchemaProvider has been closed") if @closed
+          raise Colonnade::Error.new("SqliteSchemaProvider has been closed") if @closed
           if db = @db
             db
           else
-            uri = @uri || raise Querious::Error.new("SqliteSchemaProvider has neither a DB::Database nor a URI")
+            uri = @uri || raise Colonnade::Error.new("SqliteSchemaProvider has neither a DB::Database nor a URI")
             opened = DB.open(uri)
             @db = opened
             opened
@@ -161,11 +161,11 @@ module Querious
     # same-source join and aggregate pushdown across all tables in the remote database.
     #
     # ```
-    # provider = Querious::Federation::PostgresSchemaProvider.new(
+    # provider = Colonnade::Federation::PostgresSchemaProvider.new(
     #   "postgres://user:pass@localhost/app",
     #   pg_schema: "public",
     # )
-    # session = Querious::Session.new
+    # session = Colonnade::Session.new
     # session.register_schema("pg_app", provider)
     # ```
     class PostgresSchemaProvider
@@ -217,20 +217,20 @@ module Querious
 
       # Returns the active `DB::Database`, lazily opening the URI connection if needed.
       #
-      # Raises `Querious::Error` if this provider has already been closed.
+      # Raises `Colonnade::Error` if this provider has already been closed.
       def database : DB::Database
         @mutex.read do
-          raise Querious::Error.new("PostgresSchemaProvider has been closed") if @closed
+          raise Colonnade::Error.new("PostgresSchemaProvider has been closed") if @closed
           if db = @db
             return db
           end
         end
         @mutex.write do
-          raise Querious::Error.new("PostgresSchemaProvider has been closed") if @closed
+          raise Colonnade::Error.new("PostgresSchemaProvider has been closed") if @closed
           if db = @db
             db
           else
-            uri = @uri || raise Querious::Error.new("PostgresSchemaProvider has neither a DB::Database nor a URI")
+            uri = @uri || raise Colonnade::Error.new("PostgresSchemaProvider has neither a DB::Database nor a URI")
             opened = DB.open(uri)
             @db = opened
             opened
@@ -307,10 +307,10 @@ module Querious
     end
 
     # Federated `CatalogProvider` exposing remote SQLite or PostgreSQL schemas
-    # and auto-discovered tables under a named Querious catalog (e.g. `SELECT * FROM sqlite_db.public.users`).
+    # and auto-discovered tables under a named Colonnade catalog (e.g. `SELECT * FROM sqlite_db.public.users`).
     #
     # ```
-    # session = Querious::Session.new
+    # session = Colonnade::Session.new
     # session.register_sqlite_catalog("app_db", "sqlite3:///path/to/app.db")
     # batches = session.collect(session.sql("SELECT * FROM app_db.public.users LIMIT 10"))
     # batches.each(&.release)
@@ -339,7 +339,7 @@ module Querious
       # under `default_schema` (and also under `sqlite_schema` when the two differ).
       #
       # ```
-      # catalog = Querious::Federation::DatabaseCatalogProvider.sqlite("sqlite3:///path/to/app.db")
+      # catalog = Colonnade::Federation::DatabaseCatalogProvider.sqlite("sqlite3:///path/to/app.db")
       # ```
       def self.sqlite(
         db_or_uri : DB::Database | String,
@@ -376,7 +376,7 @@ module Querious
       # from `information_schema.schemata`.
       #
       # ```
-      # catalog = Querious::Federation::DatabaseCatalogProvider.postgres(
+      # catalog = Colonnade::Federation::DatabaseCatalogProvider.postgres(
       #   "postgres://user:pass@localhost/warehouse",
       #   schemas: ["public", "analytics"],
       # )
@@ -440,20 +440,20 @@ module Querious
 
       # Returns the active `DB::Database`, lazily opening the URI connection if needed.
       #
-      # Raises `Querious::Error` if this catalog provider has already been closed.
+      # Raises `Colonnade::Error` if this catalog provider has already been closed.
       def database : DB::Database
         @mutex.read do
-          raise Querious::Error.new("DatabaseCatalogProvider has been closed") if @closed
+          raise Colonnade::Error.new("DatabaseCatalogProvider has been closed") if @closed
           if db = @db
             return db
           end
         end
         @mutex.write do
-          raise Querious::Error.new("DatabaseCatalogProvider has been closed") if @closed
+          raise Colonnade::Error.new("DatabaseCatalogProvider has been closed") if @closed
           if db = @db
             db
           else
-            uri = @uri || raise Querious::Error.new("DatabaseCatalogProvider has neither a DB::Database nor a URI")
+            uri = @uri || raise Colonnade::Error.new("DatabaseCatalogProvider has neither a DB::Database nor a URI")
             opened = DB.open(uri)
             @db = opened
             opened

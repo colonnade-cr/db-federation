@@ -1,6 +1,6 @@
 require "./spec_helper"
 
-include Querious::DSL
+include Colonnade::DSL
 
 private def setup_sqlite_fed_db : DB::Database
   db = DB.open("sqlite3://%3Amemory%3A?max_pool_size=1")
@@ -48,9 +48,9 @@ private def setup_sqlite_fed_db : DB::Database
   db
 end
 
-describe "Querious::Federation TypeMapping & ColumnBuilders" do
+describe "Colonnade::Federation TypeMapping & ColumnBuilders" do
   it "maps PostgreSQL DATE, NUMERIC/DECIMAL, BYTEA, and Timestamp accurately" do
-    tm = Querious::Federation::TypeMapping
+    tm = Colonnade::Federation::TypeMapping
 
     tm.map_postgres_type("date", "date").should eq(Arrow::DataType.date32)
     tm.map_postgres_type("bytea", "bytea").should eq(Arrow::DataType.binary_view)
@@ -73,7 +73,7 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
         Arrow::TimeUnit::Nanosecond  => t.to_unix_ns.to_i64,
       }.each do |unit, expected|
         dt = Arrow::DataType.timestamp(unit)
-        builder = Querious::Federation::DbScanExec::Int64ColumnBuilder.new(4, pool, dt)
+        builder = Colonnade::Federation::DbScanExec::Int64ColumnBuilder.new(4, pool, dt)
         builder.append_value(t)
         builder.append_value(nil)
         arr = builder.finish(pool).as(Arrow::Int64Array)
@@ -92,7 +92,7 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
     with_checked_pool do |pool|
       # Decimal128 from PG::Numeric + String + Int64 + Nil
       dec_dt = Arrow::DataType.decimal128(12, 2)
-      dec_b = Querious::Federation::DbScanExec::Decimal128ColumnBuilder.new(4, pool, dec_dt)
+      dec_b = Colonnade::Federation::DbScanExec::Decimal128ColumnBuilder.new(4, pool, dec_dt)
       pg_num = PG::Numeric.new(2_i16, 0_i16, 0_i16, 2_i16, [123_i16, 4500_i16])
       dec_b.append_value(pg_num)
       dec_b.append_value("-99.95")
@@ -109,7 +109,7 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
       end
 
       # Date32 from Time + ISO String + Nil
-      d32_b = Querious::Federation::DbScanExec::Date32ColumnBuilder.new(4, pool, Arrow::DataType.date32)
+      d32_b = Colonnade::Federation::DbScanExec::Date32ColumnBuilder.new(4, pool, Arrow::DataType.date32)
       d32_b.append_value(Time.utc(2024, 1, 15))
       d32_b.append_value("1970-01-02")
       d32_b.append_value(nil)
@@ -123,7 +123,7 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
       end
 
       # BinaryView from Bytes (inline + outline) + Nil
-      bin_b = Querious::Federation::DbScanExec::BinaryViewColumnBuilder.new(4, pool)
+      bin_b = Colonnade::Federation::DbScanExec::BinaryViewColumnBuilder.new(4, pool)
       bin_b.append_value(Bytes[0xde, 0xad, 0xbe, 0xef])
       bin_b.append_value("0123456789abcdef_outline_bytes".to_slice)
       bin_b.append_value(nil)
@@ -146,7 +146,7 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
         db.exec("INSERT INTO media VALUES (1, '2024-03-20', ?, 1)", Bytes[1, 2, 3, 4])
         db.exec("INSERT INTO media VALUES (2, NULL, NULL, 0)")
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         tbl = session.register_sqlite("media", db, "media")
         tbl.schema.field("created").data_type.should eq(Arrow::DataType.date32)
         tbl.schema.field("payload").data_type.should eq(Arrow::DataType.binary_view)
@@ -174,14 +174,14 @@ describe "Querious::Federation TypeMapping & ColumnBuilders" do
   end
 end
 
-describe "Querious::Federation::SqlPushdown expanded expressions & dialects" do
+describe "Colonnade::Federation::SqlPushdown expanded expressions & dialects" do
   it "translates IN, NOT IN, BETWEEN, NOT BETWEEN, LIKE, ILIKE, CAST, CASE, UDFs, and temporal literals" do
-    sp = Querious::Federation::SqlPushdown
+    sp = Colonnade::Federation::SqlPushdown
 
     # IN / NOT IN
-    in_expr = Querious::InListExpr.new(col("tier"), [lit("pro"), lit("enterprise")] of Querious::LogicalExpr)
-    not_in_expr = Querious::InListExpr.new(col("id"), [lit(1_i64), lit(2_i64)] of Querious::LogicalExpr, negated: true)
-    sql, params, full = sp.translate_filters([in_expr, not_in_expr], Querious::Federation::SqlDialectKind::Postgres)
+    in_expr = Colonnade::InListExpr.new(col("tier"), [lit("pro"), lit("enterprise")] of Colonnade::LogicalExpr)
+    not_in_expr = Colonnade::InListExpr.new(col("id"), [lit(1_i64), lit(2_i64)] of Colonnade::LogicalExpr, negated: true)
+    sql, params, full = sp.translate_filters([in_expr, not_in_expr], Colonnade::Federation::SqlDialectKind::Postgres)
     full.should be_true
     sql.should eq(%(("tier" IN ($1, $2)) AND ("id" NOT IN ($3, $4))))
     params.should eq(["pro", "enterprise", 1_i64, 2_i64] of DB::Any)
@@ -189,81 +189,81 @@ describe "Querious::Federation::SqlPushdown expanded expressions & dialects" do
     # BETWEEN / NOT BETWEEN
     between_expr = col("score").gte(70_i64).and(col("score").lte(95_i64))
     not_between_expr = col("age").gte(18_i64).and(col("age").lte(65_i64)).not
-    sql_b, params_b, full_b = sp.translate_filters([between_expr, not_between_expr], Querious::Federation::SqlDialectKind::Sqlite)
+    sql_b, params_b, full_b = sp.translate_filters([between_expr, not_between_expr], Colonnade::Federation::SqlDialectKind::Sqlite)
     full_b.should be_true
     sql_b.should eq(%(("score" BETWEEN ? AND ?) AND ("age" NOT BETWEEN ? AND ?)))
     params_b.should eq([70_i64, 95_i64, 18_i64, 65_i64] of DB::Any)
 
     # LIKE / ILIKE across Postgres, SQLite, MySQL, ClickHouse
-    ilike = Querious::LikeExpr.new(col("name"), lit("al%"), case_insensitive: true)
-    not_like = Querious::LikeExpr.new(col("name"), lit("%z"), case_insensitive: false, negated: true)
+    ilike = Colonnade::LikeExpr.new(col("name"), lit("al%"), case_insensitive: true)
+    not_like = Colonnade::LikeExpr.new(col("name"), lit("%z"), case_insensitive: false, negated: true)
 
-    pg_like, _, _ = sp.translate_filters([ilike, not_like], Querious::Federation::SqlDialectKind::Postgres)
+    pg_like, _, _ = sp.translate_filters([ilike, not_like], Colonnade::Federation::SqlDialectKind::Postgres)
     pg_like.should eq(%(("name" ILIKE $1) AND ("name" NOT LIKE $2)))
 
-    sq_like, _, _ = sp.translate_filters([ilike, not_like], Querious::Federation::SqlDialectKind::Sqlite)
+    sq_like, _, _ = sp.translate_filters([ilike, not_like], Colonnade::Federation::SqlDialectKind::Sqlite)
     sq_like.should eq(%((LOWER("name") LIKE LOWER(?)) AND ("name" NOT LIKE ?)))
 
-    my_like, _, _ = sp.translate_filters([ilike], Querious::Federation::SqlDialectKind::MySql)
+    my_like, _, _ = sp.translate_filters([ilike], Colonnade::Federation::SqlDialectKind::MySql)
     my_like.should eq(%((LOWER(`name`) LIKE LOWER(?))))
 
-    ch_like, _, _ = sp.translate_filters([ilike], Querious::Federation::SqlDialectKind::ClickHouse)
+    ch_like, _, _ = sp.translate_filters([ilike], Colonnade::Federation::SqlDialectKind::ClickHouse)
     ch_like.should eq(%((`name` ILIKE ?)))
 
     # CAST, CASE WHEN, ScalarUdfExpr (LOWER, UPPER, COALESCE, NULLIF, MOD)
     cast_expr = col("score").cast(Arrow::DataType.int64).gt(80_i64)
-    pg_cast, _, _ = sp.translate_filters([cast_expr], Querious::Federation::SqlDialectKind::Postgres)
+    pg_cast, _, _ = sp.translate_filters([cast_expr], Colonnade::Federation::SqlDialectKind::Postgres)
     pg_cast.should eq(%((CAST("score" AS BIGINT) > $1)))
 
-    my_cast, _, _ = sp.translate_filters([cast_expr], Querious::Federation::SqlDialectKind::MySql)
+    my_cast, _, _ = sp.translate_filters([cast_expr], Colonnade::Federation::SqlDialectKind::MySql)
     my_cast.should eq(%((CAST(`score` AS SIGNED) > ?)))
 
-    ch_cast, _, _ = sp.translate_filters([cast_expr], Querious::Federation::SqlDialectKind::ClickHouse)
+    ch_cast, _, _ = sp.translate_filters([cast_expr], Colonnade::Federation::SqlDialectKind::ClickHouse)
     ch_cast.should eq(%((CAST(`score` AS Int64) > ?)))
 
-    case_expr = Querious::CaseExpr.new(
-      [{col("tier").eq("pro").as(Querious::LogicalExpr), lit(1_i64).as(Querious::LogicalExpr)}],
+    case_expr = Colonnade::CaseExpr.new(
+      [{col("tier").eq("pro").as(Colonnade::LogicalExpr), lit(1_i64).as(Colonnade::LogicalExpr)}],
       lit(0_i64)
     ).eq(1_i64)
-    case_sql, case_params, full_c = sp.translate_filters([case_expr], Querious::Federation::SqlDialectKind::Sqlite)
+    case_sql, case_params, full_c = sp.translate_filters([case_expr], Colonnade::Federation::SqlDialectKind::Sqlite)
     full_c.should be_true
     case_sql.should eq(%((CASE WHEN ("tier" = ?) THEN ? ELSE ? END = ?)))
     case_params.should eq(["pro", 1_i64, 0_i64, 1_i64] of DB::Any)
 
-    lower_udf = Querious::BlockScalarUDF.new("lower", Arrow::DataType.utf8_view) { |args, _| args[0].retain }
-    mod_udf = Querious::BlockScalarUDF.new("mod", Arrow::DataType.int64) { |args, _| args[0].retain }
-    udf_pred = Querious::ScalarUdfExpr.new(lower_udf, [col("name")] of Querious::LogicalExpr).eq("alice")
-      .and(Querious::ScalarUdfExpr.new(mod_udf, [col("id"), lit(2_i64)] of Querious::LogicalExpr).eq(0_i64))
-    udf_sql, udf_params, full_u = sp.translate_filters([udf_pred], Querious::Federation::SqlDialectKind::Postgres)
+    lower_udf = Colonnade::BlockScalarUDF.new("lower", Arrow::DataType.utf8_view) { |args, _| args[0].retain }
+    mod_udf = Colonnade::BlockScalarUDF.new("mod", Arrow::DataType.int64) { |args, _| args[0].retain }
+    udf_pred = Colonnade::ScalarUdfExpr.new(lower_udf, [col("name")] of Colonnade::LogicalExpr).eq("alice")
+      .and(Colonnade::ScalarUdfExpr.new(mod_udf, [col("id"), lit(2_i64)] of Colonnade::LogicalExpr).eq(0_i64))
+    udf_sql, udf_params, full_u = sp.translate_filters([udf_pred], Colonnade::Federation::SqlDialectKind::Postgres)
     full_u.should be_true
     udf_sql.should eq(%((LOWER("name") = $1) AND (("id" % $2) = $3)))
     udf_params.should eq(["alice", 2_i64, 0_i64] of DB::Any)
 
     # Date32 & Timestamp literals
-    d_lit = Querious::LiteralExpr.new(Querious::ScalarValue.date32((Time.utc(2024, 5, 1).to_unix // 86_400_i64).to_i32))
-    ts_lit = Querious::LiteralExpr.new(Querious::ScalarValue.timestamp(Time.utc(2024, 5, 1, 10, 20, 30).to_unix_ns.to_i64))
+    d_lit = Colonnade::LiteralExpr.new(Colonnade::ScalarValue.date32((Time.utc(2024, 5, 1).to_unix // 86_400_i64).to_i32))
+    ts_lit = Colonnade::LiteralExpr.new(Colonnade::ScalarValue.timestamp(Time.utc(2024, 5, 1, 10, 20, 30).to_unix_ns.to_i64))
 
-    pg_temp, pg_tparams, full_t = sp.translate_filters([col("d").gte(d_lit), col("ts").lt(ts_lit)], Querious::Federation::SqlDialectKind::Postgres)
+    pg_temp, pg_tparams, full_t = sp.translate_filters([col("d").gte(d_lit), col("ts").lt(ts_lit)], Colonnade::Federation::SqlDialectKind::Postgres)
     full_t.should be_true
     pg_temp.should eq(%(("d" >= DATE '2024-05-01') AND ("ts" < TIMESTAMP '2024-05-01 10:20:30')))
     pg_tparams.should be_empty
 
-    my_temp, _, _ = sp.translate_filters([col("d").eq(d_lit)], Querious::Federation::SqlDialectKind::MySql)
+    my_temp, _, _ = sp.translate_filters([col("d").eq(d_lit)], Colonnade::Federation::SqlDialectKind::MySql)
     my_temp.should eq(%((`d` = DATE '2024-05-01')))
 
-    ch_temp, _, _ = sp.translate_filters([col("ts").eq(ts_lit)], Querious::Federation::SqlDialectKind::ClickHouse)
+    ch_temp, _, _ = sp.translate_filters([col("ts").eq(ts_lit)], Colonnade::Federation::SqlDialectKind::ClickHouse)
     ch_temp.should eq(%((`ts` = TIMESTAMP '2024-05-01 10:20:30')))
   end
 
   it "generates MySQL and ClickHouse SELECT queries with backtick quoting" do
-    sp = Querious::Federation::SqlPushdown
+    sp = Colonnade::Federation::SqlPushdown
 
     my_sql, my_params, full_m = sp.build_select(
       "analytics.events",
       ["id", "kind"],
       [col("kind").eq("click")],
       10_i64,
-      Querious::Federation::SqlDialectKind::MySql
+      Colonnade::Federation::SqlDialectKind::MySql
     )
     full_m.should be_true
     my_sql.should eq("SELECT `id`, `kind` FROM `analytics`.`events` WHERE (`kind` = ?) LIMIT 10")
@@ -274,7 +274,7 @@ describe "Querious::Federation::SqlPushdown expanded expressions & dialects" do
       ["host", "val"],
       [col("val").gt(99.5)],
       5_i64,
-      Querious::Federation::SqlDialectKind::ClickHouse
+      Colonnade::Federation::SqlDialectKind::ClickHouse
     )
     full_ch.should be_true
     ch_sql.should eq("SELECT `host`, `val` FROM `default`.`metrics` WHERE (`val` > ?) LIMIT 5")
@@ -282,12 +282,12 @@ describe "Querious::Federation::SqlPushdown expanded expressions & dialects" do
   end
 end
 
-describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
+describe "Colonnade::Federation::FederationOptimizerRule (Subplan Pushdown)" do
   it "pushes GROUP BY + COUNT/SUM/MIN/MAX/AVG + HAVING + ORDER BY + LIMIT/OFFSET into SQLite" do
     with_checked_pool do |pool|
       db = setup_sqlite_fed_db
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         users_tbl = session.register_sqlite("users", db, "users")
 
         query = <<-SQL
@@ -344,7 +344,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
     with_checked_pool do |pool|
       db = setup_sqlite_fed_db
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         users_tbl = session.register_sqlite("users", db, "users")
         session.register_sqlite("orders", db, "orders")
 
@@ -458,7 +458,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
     with_checked_pool do |pool|
       db = setup_sqlite_fed_db
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         users_tbl = session.register_sqlite("users", db, "users")
 
         # DISTINCT + ORDER BY + OFFSET without LIMIT
@@ -525,7 +525,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
     with_checked_pool do |pool|
       db = setup_sqlite_fed_db
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         session.register_sqlite("users", db, "users")
         session.register_sqlite("orders", db, "orders")
 
@@ -555,7 +555,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
         db2.exec("CREATE TABLE ext_notes (user_id INTEGER NOT NULL, note TEXT NOT NULL)")
         db2.exec("INSERT INTO ext_notes VALUES (1, 'vip'), (3, 'beta')")
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         session.register_sqlite("users", db1, "users")
         session.register_sqlite("ext_notes", db2, "ext_notes")
 
@@ -577,7 +577,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
           batches.each(&.release)
         end
 
-        # Unsupported aggregate (PERCENTILE) falls back cleanly to Querious HashAggregateExec
+        # Unsupported aggregate (PERCENTILE) falls back cleanly to Colonnade HashAggregateExec
         pct_sql = "SELECT PERCENTILE(score, 0.5) AS p50 FROM users WHERE score IS NOT NULL"
         pct_phys = session.create_physical_plan(session.sql(pct_sql))
         pct_phys.explain.should contain("HashAggregateExec")
@@ -612,7 +612,7 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
 
   it "generates sequential $1/$2/$3 Postgres SQL for federated joins, aggregates, and HAVING" do
     with_checked_pool do |pool|
-      session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+      session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
       u_schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("tier", Arrow::DataType.utf8_view, nullable: false),
@@ -655,14 +655,14 @@ describe "Querious::Federation::FederationOptimizerRule (Subplan Pushdown)" do
   end
 end
 
-describe "Querious::Federation Catalog Auto-Discovery, Custom SQL Queries, and Thread Safety" do
+describe "Colonnade::Federation Catalog Auto-Discovery, Custom SQL Queries, and Thread Safety" do
   it "auto-discovers SQLite tables/views via SqliteSchemaProvider & DatabaseCatalogProvider with join pushdown" do
     with_checked_pool do |pool|
       db = setup_sqlite_fed_db
       begin
         db.exec("CREATE VIEW pro_users AS SELECT id, name, score FROM users WHERE tier = 'pro'")
 
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         cat = session.register_sqlite_catalog("fed", db)
 
         sp = cat.schema?("public").not_nil!
@@ -708,7 +708,7 @@ describe "Querious::Federation Catalog Auto-Discovery, Custom SQL Queries, and T
     with_checked_pool do |pool|
       db = setup_sqlite_fed_db
       begin
-        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool))
+        session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
         qtbl = session.register_sqlite_query(
           "high_earners",
           db,
@@ -762,12 +762,12 @@ describe "Querious::Federation Catalog Auto-Discovery, Custom SQL Queries, and T
     with_checked_pool do |pool|
       db = setup_sqlite_fed_db
       begin
-        tbl = Querious::Federation::SqliteTable.new(db, "users")
+        tbl = Colonnade::Federation::SqliteTable.new(db, "users")
         done = Channel(Nil).new(8)
         8.times do |i|
           spawn do
             20.times do |j|
-              tbl.scan([0, 1], [col("id").eq((i * 20 + j).to_i64)] of Querious::LogicalExpr, 5_i64)
+              tbl.scan([0, 1], [col("id").eq((i * 20 + j).to_i64)] of Colonnade::LogicalExpr, 5_i64)
               _ = tbl.last_pushed_sql
               _ = tbl.last_pushed_params
             end

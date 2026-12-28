@@ -1,7 +1,7 @@
 require "file_utils"
 require "./spec_helper"
 
-include Querious::DSL
+include Colonnade::DSL
 
 private def setup_sqlite_users_db : DB::Database
   db = DB.open("sqlite3://%3Amemory%3A?max_pool_size=1")
@@ -33,7 +33,7 @@ private def setup_sqlite_users_db : DB::Database
   db
 end
 
-describe Querious::Federation::SqlPushdown do
+describe Colonnade::Federation::SqlPushdown do
   it "translates comparison, logical, arithmetic, NOT, and IS NULL predicates for SQLite (?)" do
     expr = col("tier").eq("pro")
       .and(col("score").gte(80.0))
@@ -41,9 +41,9 @@ describe Querious::Federation::SqlPushdown do
       .and((col("bonus") + 10_i64).gt(25_i64).or(col("vip").eq(true)))
       .and(col("archived").eq(true).not)
 
-    where_sql, params, fully_pushed = Querious::Federation::SqlPushdown.translate_filters(
+    where_sql, params, fully_pushed = Colonnade::Federation::SqlPushdown.translate_filters(
       [expr],
-      Querious::Federation::SqlDialectKind::Sqlite
+      Colonnade::Federation::SqlDialectKind::Sqlite
     )
 
     fully_pushed.should be_true
@@ -60,12 +60,12 @@ describe Querious::Federation::SqlPushdown do
       col("deleted_at").is_null,
     ]
 
-    sql, params, fully_pushed = Querious::Federation::SqlPushdown.build_select(
+    sql, params, fully_pushed = Colonnade::Federation::SqlPushdown.build_select(
       "public.users",
       ["id", "name"],
       filters,
       25_i64,
-      Querious::Federation::SqlDialectKind::Postgres
+      Colonnade::Federation::SqlDialectKind::Postgres
     )
 
     fully_pushed.should be_true
@@ -76,19 +76,19 @@ describe Querious::Federation::SqlPushdown do
   end
 
   it "skips unsupported expressions cleanly without corrupting parameters or pushing unsafe LIMIT" do
-    udf = Querious::BlockScalarUDF.new("is_special", Arrow::DataType.boolean) do |args, pool|
+    udf = Colonnade::BlockScalarUDF.new("is_special", Arrow::DataType.boolean) do |args, pool|
       Arrow::BooleanArray.from_values(Array(Bool).new(args[0].length, true), pool: pool)
     end
-    unsupported = Querious::ScalarUdfExpr.new(udf, [col("name")] of Querious::LogicalExpr)
+    unsupported = Colonnade::ScalarUdfExpr.new(udf, [col("name")] of Colonnade::LogicalExpr)
     mixed_or = col("tier").eq("pro").or(unsupported)
     supported = col("score").gt(50_i64)
 
-    sql, params, fully_pushed = Querious::Federation::SqlPushdown.build_select(
+    sql, params, fully_pushed = Colonnade::Federation::SqlPushdown.build_select(
       "users",
       ["id", "name"],
       [mixed_or, supported],
       10_i64,
-      Querious::Federation::SqlDialectKind::Postgres
+      Colonnade::Federation::SqlDialectKind::Postgres
     )
 
     fully_pushed.should be_false
@@ -98,12 +98,12 @@ describe Querious::Federation::SqlPushdown do
   end
 
   it "emits SELECT 1 for empty column projections and safely escapes quotes in identifiers" do
-    sql, params, fully_pushed = Querious::Federation::SqlPushdown.build_select(
+    sql, params, fully_pushed = Colonnade::Federation::SqlPushdown.build_select(
       %(odd"table),
       [] of String,
       [col(%(weird"col)).neq("x")],
       5_i64,
-      Querious::Federation::SqlDialectKind::Sqlite
+      Colonnade::Federation::SqlDialectKind::Sqlite
     )
 
     fully_pushed.should be_true
@@ -112,7 +112,7 @@ describe Querious::Federation::SqlPushdown do
   end
 end
 
-describe Querious::Federation::DbTableProvider do
+describe Colonnade::Federation::DbTableProvider do
   it "auto-introspects SQLite schema via PRAGMA table_info and decodes all types including NULLs" do
     with_checked_pool do |pool|
       db = setup_sqlite_users_db
@@ -130,8 +130,8 @@ describe Querious::Federation::DbTableProvider do
         db.exec("INSERT INTO typed_sample VALUES (?, ?, ?, ?, ?, ?)", 100_i64, 42, 3.14, 1.5, 1, "hello")
         db.exec("INSERT INTO typed_sample VALUES (?, ?, ?, ?, ?, ?)", 200_i64, nil, nil, nil, nil, nil)
 
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         tbl = session.register_sqlite("typed_sample", db, "typed_sample", batch_size: 1)
 
         schema = tbl.schema
@@ -178,8 +178,8 @@ describe Querious::Federation::DbTableProvider do
     with_checked_pool do |pool|
       db = setup_sqlite_users_db
       begin
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         users_tbl = session.register_sqlite("users", db, "users", batch_size: 2)
 
         batches = session.collect(
@@ -227,8 +227,8 @@ describe Querious::Federation::DbTableProvider do
     with_checked_pool do |pool|
       db = setup_sqlite_users_db
       begin
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         users_tbl = session.register_sqlite("users", db, "users")
 
         # Register a UDF that cannot be pushed down to SQLite
@@ -296,8 +296,8 @@ describe Querious::Federation::DbTableProvider do
     with_checked_pool do |pool|
       db = setup_sqlite_users_db
       begin
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         users_tbl = session.register_sqlite("users", db, "users", batch_size: 2)
 
         event_schema = Arrow::Schema.new([
@@ -306,7 +306,7 @@ describe Querious::Federation::DbTableProvider do
           Arrow::Field.new("action", Arrow::DataType.utf8_view, nullable: false),
         ])
 
-        ch = Channel(Querious::StreamMessage).new(4)
+        ch = Channel(Colonnade::StreamMessage).new(4)
         session.register_stream("events", event_schema, ch)
 
         # Feed two live streaming micro-batches asynchronously
@@ -330,7 +330,7 @@ describe Querious::Federation::DbTableProvider do
             ] of Arrow::ColumnArray
           )
           ch.send(b2)
-          ch.send(Querious::EndOfStream.new)
+          ch.send(Colonnade::EndOfStream.new)
         end
 
         query = <<-SQL
@@ -378,7 +378,7 @@ describe Querious::Federation::DbTableProvider do
   end
 
   it "opens a SQLite file URI lazily, closes cleanly, and leaks zero memory on early stream cancel" do
-    tmp_path = File.tempname("querious_db_fed", ".sqlite3")
+    tmp_path = File.tempname("colonnade_db_fed", ".sqlite3")
     begin
       DB.open("sqlite3://#{tmp_path}") do |seed_db|
         seed_db.exec("CREATE TABLE items (id INTEGER NOT NULL, label TEXT NOT NULL)")
@@ -388,8 +388,8 @@ describe Querious::Federation::DbTableProvider do
       end
 
       with_checked_pool do |pool|
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         tbl = session.register_sqlite("items", "sqlite3://#{tmp_path}", "items", batch_size: 2)
         begin
           stream = session.execute_stream(session.sql("SELECT id, label FROM items"))
@@ -416,8 +416,8 @@ describe Querious::Federation::DbTableProvider do
 
   it "generates PostgreSQL $1/$2 pushed-down SQL via register_postgres with explicit schema" do
     with_checked_pool do |pool|
-      env = Querious::RuntimeEnv.new(memory_pool: pool)
-      session = Querious::Session.new(runtime_env: env)
+      env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+      session = Colonnade::Session.new(runtime_env: env)
 
       pg_schema = Arrow::Schema.new([
         Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
@@ -455,8 +455,8 @@ describe Querious::Federation::DbTableProvider do
     with_checked_pool do |pool|
       db = setup_sqlite_users_db
       begin
-        env = Querious::RuntimeEnv.new(memory_pool: pool)
-        session = Querious::Session.new(runtime_env: env)
+        env = Colonnade::RuntimeEnv.new(memory_pool: pool)
+        session = Colonnade::Session.new(runtime_env: env)
         session.register_sqlite("users", db, "users")
 
         # Empty result set
@@ -464,8 +464,8 @@ describe Querious::Federation::DbTableProvider do
         empty_batches.should be_empty
 
         # Missing table raises SchemaError on introspection
-        missing = Querious::Federation::SqliteTable.new(db, "does_not_exist")
-        expect_raises(Querious::SchemaError) { missing.schema }
+        missing = Colonnade::Federation::SqliteTable.new(db, "does_not_exist")
+        expect_raises(Colonnade::SchemaError) { missing.schema }
 
         # Decode error mid-batch releases all partially-built column builders cleanly
         db.exec("CREATE TABLE bad_rows (id INTEGER, num TEXT)")
