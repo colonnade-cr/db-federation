@@ -2,18 +2,18 @@ require "db"
 require "sqlite3"
 require "pg"
 require "sync"
-require "querious-engine"
+require "colonnade-engine"
 require "./sql_pushdown"
 
-module Querious
+module Colonnade
   module Federation
     # Shared SQL-to-Arrow type mapping helpers for SQLite and PostgreSQL.
     #
     # ```
-    # Querious::Federation::TypeMapping.map_sqlite_type("INTEGER")
+    # Colonnade::Federation::TypeMapping.map_sqlite_type("INTEGER")
     # # => Arrow::DataType.int64
     #
-    # Querious::Federation::TypeMapping.map_postgres_type("numeric", "numeric", 12, 2)
+    # Colonnade::Federation::TypeMapping.map_postgres_type("numeric", "numeric", 12, 2)
     # # => Arrow::DataType.decimal128(12, 2)
     # ```
     module TypeMapping
@@ -100,10 +100,10 @@ module Querious
     # (SQLite3 or PostgreSQL) with projection, filter, and limit pushdown.
     #
     # ```
-    # provider = Querious::Federation::DbTableProvider.new(
+    # provider = Colonnade::Federation::DbTableProvider.new(
     #   "sqlite3:///path/to/app.db",
     #   "users",
-    #   Querious::Federation::SqlDialectKind::Sqlite,
+    #   Colonnade::Federation::SqlDialectKind::Sqlite,
     # )
     # schema = provider.schema
     # provider.close
@@ -183,17 +183,17 @@ module Querious
       # Returns the active `DB::Database`, lazily opening the URI connection if needed.
       def database : DB::Database
         @mutex.read do
-          raise Querious::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
+          raise Colonnade::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
           if db = @db
             return db
           end
         end
         @mutex.write do
-          raise Querious::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
+          raise Colonnade::Error.new("DbTableProvider for #{@remote_table.inspect} has been closed") if @closed
           if db = @db
             db
           else
-            uri = @uri || raise Querious::Error.new("DbTableProvider has neither a DB::Database nor a URI")
+            uri = @uri || raise Colonnade::Error.new("DbTableProvider has neither a DB::Database nor a URI")
             opened = DB.open(uri)
             @db = opened
             opened
@@ -350,8 +350,8 @@ module Querious
     # Convenience federated SQLite `TableProvider`.
     #
     # ```
-    # table = Querious::Federation::SqliteTable.new("sqlite3:///path/to/app.db", "users")
-    # session = Querious::Session.new
+    # table = Colonnade::Federation::SqliteTable.new("sqlite3:///path/to/app.db", "users")
+    # session = Colonnade::Session.new
     # session.register_table("users", table)
     # ```
     class SqliteTable < DbTableProvider
@@ -371,8 +371,8 @@ module Querious
     # Convenience federated PostgreSQL `TableProvider`.
     #
     # ```
-    # table = Querious::Federation::PostgresTable.new("postgres://user:pass@localhost/app", "public.orders")
-    # session = Querious::Session.new
+    # table = Colonnade::Federation::PostgresTable.new("postgres://user:pass@localhost/app", "public.orders")
+    # session = Colonnade::Session.new
     # session.register_table("orders", table)
     # ```
     class PostgresTable < DbTableProvider

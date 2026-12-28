@@ -1,7 +1,7 @@
 require "json"
-require "../src/querious-db-federation"
+require "../src/colonnade-db-federation"
 
-include Querious::DSL
+include Colonnade::DSL
 
 private struct BenchResult
   include JSON::Serializable
@@ -108,13 +108,13 @@ filters = [
   col("region").is_not_null,
   (col("bonus") + 10_i64).gt(25_i64).or(col("vip").eq(true)),
   col("archived").eq(true).not,
-] of Querious::LogicalExpr
+] of Colonnade::LogicalExpr
 
 results << run_bench("federation_pushdown_plan_1k", 1_000_i64, "plans/s", warmup: 2, iterations: 15) do
   local = 0_i64
   1_000.times do |i|
-    dialect = i.even? ? Querious::Federation::SqlDialectKind::Postgres : Querious::Federation::SqlDialectKind::Sqlite
-    sql, params, pushed = Querious::Federation::SqlPushdown.build_select(
+    dialect = i.even? ? Colonnade::Federation::SqlDialectKind::Postgres : Colonnade::Federation::SqlDialectKind::Sqlite
+    sql, params, pushed = Colonnade::Federation::SqlPushdown.build_select(
       "public.users",
       proj_cols,
       filters,
@@ -158,7 +158,7 @@ begin
   end
 
   pool = Arrow::MemoryPool.new
-  session = Querious::Session.new(runtime_env: Querious::RuntimeEnv.new(memory_pool: pool))
+  session = Colonnade::Session.new(runtime_env: Colonnade::RuntimeEnv.new(memory_pool: pool))
   session.register_sqlite("users", db, "users", batch_size: 2048)
 
   query = "SELECT tier, region, COUNT(*) AS cnt, AVG(score) AS avg_score FROM users WHERE active = TRUE AND score >= 50.0 GROUP BY tier, region"
@@ -176,4 +176,4 @@ ensure
 end
 
 raise "unreachable" if sink == -1_i64
-print_report(BenchReport.new("querious-db-federation", results), json_mode)
+print_report(BenchReport.new("colonnade-db-federation", results), json_mode)
