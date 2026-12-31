@@ -1,14 +1,14 @@
-name: colonnade-db-federation
+name: queryflow-db-federation
 version: 0.1.0
 authors:
   - Stephen Belanger
 description: |
-  Federated SQLite and PostgreSQL TableProviders with projection, filter, and limit pushdown for Colonnade.
+  Federated SQLite and PostgreSQL TableProviders with projection, filter, and limit pushdown for QueryFlow.
 crystal: '>= 1.22.0'
 license: MIT
 dependencies:
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main
   db:
     github: crystal-lang/crystal-db

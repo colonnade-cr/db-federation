@@ -2,11 +2,11 @@ require "db"
 require "sqlite3"
 require "pg"
 require "sync"
-require "colonnade-engine"
+require "queryflow-engine"
 require "./sql_pushdown"
 require "./db_table"
 
-module Colonnade
+module QueryFlow
   module Federation
     # Physical execution operator for a whole pushed-down federated SQL subplan
     # (aggregates, same-source joins, sorts, limits/offsets, distinct, or custom SQL).
@@ -90,13 +90,13 @@ module Colonnade
     #    `Session#register_postgres_query`).
     #
     # ```
-    # tbl = Colonnade::Federation::FederatedQueryTable.new(
+    # tbl = QueryFlow::Federation::FederatedQueryTable.new(
     #   "sqlite3:///path/to/app.db",
     #   "SELECT id, total FROM orders WHERE status = ?",
-    #   Colonnade::Federation::SqlDialectKind::Sqlite,
+    #   QueryFlow::Federation::SqlDialectKind::Sqlite,
     #   params: ["paid"] of DB::Any,
     # )
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_table("paid_orders", tbl)
     # ```
     class FederatedQueryTable
@@ -215,17 +215,17 @@ module Colonnade
           return @source_providers[0].database
         end
         @mutex.read do
-          raise Colonnade::Error.new("FederatedQueryTable has been closed") if @closed
+          raise QueryFlow::Error.new("FederatedQueryTable has been closed") if @closed
           if db = @db
             return db
           end
         end
         @mutex.write do
-          raise Colonnade::Error.new("FederatedQueryTable has been closed") if @closed
+          raise QueryFlow::Error.new("FederatedQueryTable has been closed") if @closed
           if db = @db
             db
           else
-            uri = @uri || raise Colonnade::Error.new("FederatedQueryTable has neither a DB::Database nor a URI")
+            uri = @uri || raise QueryFlow::Error.new("FederatedQueryTable has neither a DB::Database nor a URI")
             opened = DB.open(uri)
             @db = opened
             opened
@@ -511,11 +511,11 @@ module Colonnade
     # - Sort & Limit/Offset pushdown: `ORDER BY ... [ASC|DESC] [NULLS FIRST|LAST] LIMIT N OFFSET M`
     # - Distinct pushdown: `SELECT DISTINCT ...`
     # - Computed projections (`CAST`, `CASE`, arithmetic, pushable scalar UDFs)
-    # - Automatic graceful fallback to Colonnade whenever any operator, expression,
+    # - Automatic graceful fallback to QueryFlow whenever any operator, expression,
     #   or cross-source join cannot be safely pushed down.
     #
     # ```
-    # rewriter = Colonnade::Federation::FederationRewriter.new
+    # rewriter = QueryFlow::Federation::FederationRewriter.new
     # federated_plan = rewriter.rewrite(logical_plan)
     # ```
     class FederationRewriter
@@ -1312,7 +1312,7 @@ module Colonnade
     # `Session#register_postgres`, or `Session#enable_federation_pushdown`.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.enable_federation_pushdown
     # ```
     class FederationOptimizerRule
