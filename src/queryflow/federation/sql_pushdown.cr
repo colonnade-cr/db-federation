@@ -1,7 +1,7 @@
 require "db"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   module Federation
     # Target SQL dialect for federated query generation and parameter placeholders.
     enum SqlDialectKind : UInt8
@@ -23,11 +23,11 @@ module Colonnade
     # composed queries, joins, subqueries, and clauses.
     #
     # ```
-    # frag = Colonnade::Federation::SqlFragment.raw("SELECT * FROM \"users\" WHERE \"age\" >= ") +
-    #        Colonnade::Federation::SqlFragment.param(21_i64) +
+    # frag = QueryFlow::Federation::SqlFragment.raw("SELECT * FROM \"users\" WHERE \"age\" >= ") +
+    #        QueryFlow::Federation::SqlFragment.param(21_i64) +
     #        " AND \"status\" = " +
-    #        Colonnade::Federation::SqlFragment.param("active")
-    # sql, params = frag.render(Colonnade::Federation::SqlDialectKind::Postgres)
+    #        QueryFlow::Federation::SqlFragment.param("active")
+    # sql, params = frag.render(QueryFlow::Federation::SqlDialectKind::Postgres)
     # # sql => "SELECT * FROM \"users\" WHERE \"age\" >= $1 AND \"status\" = $2"
     # # params => [21_i64, "active"]
     # ```
@@ -58,10 +58,10 @@ module Colonnade
       # bind parameters in left-to-right order.
       #
       # ```
-      # a = Colonnade::Federation::SqlFragment.raw("\"x\" = ") + Colonnade::Federation::SqlFragment.param(1_i64)
-      # b = Colonnade::Federation::SqlFragment.raw("\"y\" = ") + Colonnade::Federation::SqlFragment.param(2_i64)
-      # combined = Colonnade::Federation::SqlFragment.join([a, b], " AND ")
-      # sql, _ = combined.render(Colonnade::Federation::SqlDialectKind::Postgres)
+      # a = QueryFlow::Federation::SqlFragment.raw("\"x\" = ") + QueryFlow::Federation::SqlFragment.param(1_i64)
+      # b = QueryFlow::Federation::SqlFragment.raw("\"y\" = ") + QueryFlow::Federation::SqlFragment.param(2_i64)
+      # combined = QueryFlow::Federation::SqlFragment.join([a, b], " AND ")
+      # sql, _ = combined.render(QueryFlow::Federation::SqlDialectKind::Postgres)
       # # sql => "\"x\" = $1 AND \"y\" = $2"
       # ```
       def self.join(parts : Array(SqlFragment), separator : String) : SqlFragment
@@ -135,15 +135,15 @@ module Colonnade
       end
     end
 
-    # Translates Colonnade `LogicalExpr` predicates and expressions into
+    # Translates QueryFlow `LogicalExpr` predicates and expressions into
     # parameterized SQL across SQLite, PostgreSQL, MySQL, and ClickHouse dialects,
     # and builds complete federated `SELECT` queries.
     #
     # ```
-    # sql, params, fully_pushed = Colonnade::Federation::SqlPushdown.build_select(
+    # sql, params, fully_pushed = QueryFlow::Federation::SqlPushdown.build_select(
     #   "public.users",
     #   ["id", "name"],
-    #   dialect: Colonnade::Federation::SqlDialectKind::Postgres,
+    #   dialect: QueryFlow::Federation::SqlDialectKind::Postgres,
     # )
     # ```
     module SqlPushdown

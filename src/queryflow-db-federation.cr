@@ -1,26 +1,26 @@
-require "colonnade-engine"
+require "queryflow-engine"
 require "db"
 require "sqlite3"
 require "pg"
-require "./colonnade/federation/sql_pushdown"
-require "./colonnade/federation/db_table"
-require "./colonnade/federation/federated_plan"
-require "./colonnade/federation/catalog"
+require "./queryflow/federation/sql_pushdown"
+require "./queryflow/federation/db_table"
+require "./queryflow/federation/federated_plan"
+require "./queryflow/federation/catalog"
 
-module Colonnade
+module QueryFlow
   # Federated SQLite and PostgreSQL `TableProvider`s, auto-discovered
   # `SchemaProvider` / `CatalogProvider` implementations, and whole-subplan
   # SQL pushdown (`FederationOptimizerRule`, `FederationRewriter`, `SqlPushdown`)
-  # for Colonnade.
+  # for QueryFlow.
   #
   # ```
-  # require "colonnade-db-federation"
+  # require "queryflow-db-federation"
   #
   # DB.open("sqlite3://%3Amemory%3A") do |db|
   #   db.exec("CREATE TABLE items (id INTEGER, price REAL)")
   #   db.exec("INSERT INTO items VALUES (1, 10.0), (2, 25.5)")
   #
-  #   session = Colonnade::Session.new
+  #   session = QueryFlow::Session.new
   #   session.register_sqlite("items", db, "items")
   #   batches = session.collect(session.sql("SELECT SUM(price) AS total FROM items"))
   #   batches.each(&.release)
@@ -43,7 +43,7 @@ module Colonnade
     # optimization plus federated subplan pushdown.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_sqlite("items", db, "items")
     # plan = session.optimize_federated(session.sql("SELECT COUNT(*) FROM items"))
     # ```
@@ -60,7 +60,7 @@ module Colonnade
     # in the same SQLite database to allow same-source join pushdown.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_sqlite("users", "sqlite3:///path/to/app.db", "users")
     # batches = session.collect(session.sql("SELECT id, name FROM users WHERE id > 10 LIMIT 5"))
     # batches.each(&.release)
@@ -86,7 +86,7 @@ module Colonnade
     # Arrow `Float64` instead of `Decimal128`.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_postgres("orders", "postgres://user:pass@localhost/app", "public.orders")
     # batches = session.collect(session.sql("SELECT customer_id, SUM(amount) FROM orders GROUP BY customer_id"))
     # batches.each(&.release)
@@ -119,7 +119,7 @@ module Colonnade
     # around the custom SQL query and pushed down to SQLite.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_sqlite_query(
     #   "active_users",
     #   db,
@@ -156,7 +156,7 @@ module Colonnade
     # around the custom SQL query with renumbered `$1, $2, ...` bind parameters.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_postgres_query(
     #   "recent_orders",
     #   "postgres://user:pass@localhost/app",
@@ -192,7 +192,7 @@ module Colonnade
     # Auto-discovers and registers all tables in a SQLite database under `schema_name`.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_sqlite_schema("app", "sqlite3:///path/to/app.db")
     # batches = session.collect(session.sql("SELECT * FROM app.users LIMIT 10"))
     # batches.each(&.release)
@@ -218,7 +218,7 @@ module Colonnade
     # Registers a SQLite database as a named federated catalog with auto-discovered tables.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_sqlite_catalog("app_db", "sqlite3:///path/to/app.db")
     # batches = session.collect(session.sql("SELECT * FROM app_db.public.users LIMIT 10"))
     # batches.each(&.release)
@@ -246,7 +246,7 @@ module Colonnade
     # Auto-discovers and registers all tables in a PostgreSQL schema under `schema_name`.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_postgres_schema("pg_app", "postgres://user:pass@localhost/app", pg_schema: "public")
     # ```
     def register_postgres_schema(
@@ -275,7 +275,7 @@ module Colonnade
     # are discovered lazily on first access.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_postgres_catalog("warehouse", "postgres://user:pass@localhost/warehouse")
     # ```
     def register_postgres_catalog(

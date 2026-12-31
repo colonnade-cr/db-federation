@@ -1,7 +1,7 @@
 # Standalone live PostgreSQL 17 + SQLite federated interoperability validation suite
-# for `colonnade-db-federation`.
+# for `queryflow-db-federation`.
 #
-# Run from `shards/colonnade-db-federation`:
+# Run from `shards/queryflow-db-federation`:
 #   crystal run -Dexecution_context interop/validate.cr
 #
 # Optional environment overrides:
@@ -12,11 +12,11 @@ require "db"
 require "pg"
 require "socket"
 require "sqlite3"
-require "../src/colonnade-db-federation"
+require "../src/queryflow-db-federation"
 
 POSTGRES_IMAGE = ENV["POSTGRES_IMAGE"]? || "postgres:17-alpine"
 PG_USER        = "postgres"
-PG_PASSWORD    = "colonnade"
+PG_PASSWORD    = "queryflow"
 PG_DB          = "fedtest"
 
 class ValidationRunner
@@ -228,11 +228,11 @@ end
 cli = detect_container_cli
 port = find_free_port
 pg_uri = "postgres://#{PG_USER}:#{PG_PASSWORD}@127.0.0.1:#{port}/#{PG_DB}"
-sqlite_path = File.tempname("colonnade_db_fed_interop", ".sqlite3")
+sqlite_path = File.tempname("queryflow_db_fed_interop", ".sqlite3")
 sqlite_uri = "sqlite3://#{sqlite_path}"
-container_name = "colonnade-pg-fed-interop-#{Process.pid}-#{Random.rand(100_000)}"
+container_name = "queryflow-pg-fed-interop-#{Process.pid}-#{Random.rand(100_000)}"
 
-puts "=== colonnade-db-federation Live PostgreSQL 17 + SQLite Interop Validation ==="
+puts "=== queryflow-db-federation Live PostgreSQL 17 + SQLite Interop Validation ==="
 puts "Container CLI : #{cli}"
 puts "Image         : #{POSTGRES_IMAGE}"
 puts "PostgreSQL    : 127.0.0.1:#{port}/#{PG_DB}"
@@ -258,8 +258,8 @@ unless code == 0
 end
 
 runner = ValidationRunner.new
-pg_cat : Colonnade::Federation::DatabaseCatalogProvider? = nil
-sq_cat : Colonnade::Federation::DatabaseCatalogProvider? = nil
+pg_cat : QueryFlow::Federation::DatabaseCatalogProvider? = nil
+sq_cat : QueryFlow::Federation::DatabaseCatalogProvider? = nil
 
 begin
   wait_for_postgres(pg_uri, timeout: 45.seconds)
@@ -267,7 +267,7 @@ begin
   seed_sqlite(sqlite_path)
 
   pool = Arrow::MemoryPool.new
-  session = Colonnade::Session.new(Colonnade::RuntimeEnv.new(memory_pool: pool))
+  session = QueryFlow::Session.new(QueryFlow::RuntimeEnv.new(memory_pool: pool))
 
   pg_cat = session.register_postgres_catalog("pg", pg_uri)
   sq_cat = session.register_sqlite_catalog("sq", sqlite_uri)
@@ -281,7 +281,7 @@ begin
     pg_pub = pg_catalog.schema?("public").not_nil!
     runner.assert_eq(pg_pub.table_names, ["pg_customers", "pg_orders"], "pg public tables")
 
-    cust_tbl = pg_pub.table?("pg_customers").not_nil!.as(Colonnade::Federation::PostgresTable)
+    cust_tbl = pg_pub.table?("pg_customers").not_nil!.as(QueryFlow::Federation::PostgresTable)
     cust_schema = cust_tbl.schema
     runner.assert_eq(
       cust_schema.column_names,
@@ -298,7 +298,7 @@ begin
     runner.assert_eq(cust_schema.field("active").data_type, Arrow::DataType.boolean, "pg BOOLEAN -> Boolean")
     runner.assert_eq(cust_schema.field("active").nullable?, false, "pg_customers.active NOT NULL")
 
-    ord_tbl = pg_pub.table?("pg_orders").not_nil!.as(Colonnade::Federation::PostgresTable)
+    ord_tbl = pg_pub.table?("pg_orders").not_nil!.as(QueryFlow::Federation::PostgresTable)
     ord_schema = ord_tbl.schema
     runner.assert_eq(
       ord_schema.column_names,
@@ -314,13 +314,13 @@ begin
     sq_pub = sq_catalog.schema?("public").not_nil!
     runner.assert_eq(sq_pub.table_names, ["sq_discounts", "sq_regions"], "sqlite public tables")
 
-    reg_tbl = sq_pub.table?("sq_regions").not_nil!.as(Colonnade::Federation::SqliteTable)
+    reg_tbl = sq_pub.table?("sq_regions").not_nil!.as(QueryFlow::Federation::SqliteTable)
     reg_schema = reg_tbl.schema
     runner.assert_eq(reg_schema.column_names, ["region_code", "region_name", "tax_rate", "eu_member"], "sq_regions columns")
     runner.assert_eq(reg_schema.field("tax_rate").data_type, Arrow::DataType.float64, "sqlite REAL -> Float64")
     runner.assert_eq(reg_schema.field("eu_member").data_type, Arrow::DataType.boolean, "sqlite BOOLEAN -> Boolean")
 
-    disc_tbl = sq_pub.table?("sq_discounts").not_nil!.as(Colonnade::Federation::SqliteTable)
+    disc_tbl = sq_pub.table?("sq_discounts").not_nil!.as(QueryFlow::Federation::SqliteTable)
     disc_schema = disc_tbl.schema
     runner.assert_eq(disc_schema.column_names, ["region_code", "min_amount", "discount_pct", "promo_code"], "sq_discounts columns")
     runner.assert_eq(disc_schema.field("promo_code").nullable?, true, "sq_discounts.promo_code nullable")
@@ -329,7 +329,7 @@ begin
   # 2. Single-source SQL against PostgreSQL: WHERE, projection, LIMIT pushdown & NULLs
   runner.section("2. PostgreSQL single-source filter/projection/LIMIT pushdown & NULLs") do
     pg_pub = pg_cat.not_nil!.schema?("public").not_nil!
-    cust_tbl = pg_pub.table?("pg_customers").not_nil!.as(Colonnade::Federation::PostgresTable)
+    cust_tbl = pg_pub.table?("pg_customers").not_nil!.as(QueryFlow::Federation::PostgresTable)
 
     sql_push = <<-SQL
       SELECT name, credit_limit, active
@@ -443,8 +443,8 @@ begin
   # 3. Single-source SQL against SQLite: filter, projection, LIMIT pushdown & exact results
   runner.section("3. SQLite single-source filter/projection/LIMIT pushdown & NULLs") do
     sq_pub = sq_cat.not_nil!.schema?("public").not_nil!
-    reg_tbl = sq_pub.table?("sq_regions").not_nil!.as(Colonnade::Federation::SqliteTable)
-    disc_tbl = sq_pub.table?("sq_discounts").not_nil!.as(Colonnade::Federation::SqliteTable)
+    reg_tbl = sq_pub.table?("sq_regions").not_nil!.as(QueryFlow::Federation::SqliteTable)
+    disc_tbl = sq_pub.table?("sq_discounts").not_nil!.as(QueryFlow::Federation::SqliteTable)
 
     sql_sq = <<-SQL
       SELECT region_code, region_name, tax_rate
@@ -501,7 +501,7 @@ begin
   # 4. Cross-database PostgreSQL x SQLite federated JOIN + GROUP BY + ORDER BY
   runner.section("4. Cross-database PostgreSQL x SQLite JOIN + GROUP BY + ORDER BY") do
     pg_pub = pg_cat.not_nil!.schema?("public").not_nil!
-    ord_tbl = pg_pub.table?("pg_orders").not_nil!.as(Colonnade::Federation::PostgresTable)
+    ord_tbl = pg_pub.table?("pg_orders").not_nil!.as(QueryFlow::Federation::PostgresTable)
 
     cross_sql = <<-SQL
       SELECT
